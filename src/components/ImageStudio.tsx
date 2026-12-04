@@ -129,17 +129,30 @@ export function ImageStudio({
     setError(null);
 
     try {
+      let editSource: { data: string; mimeType: string } | undefined;
+      if (mode === "edit") {
+        if (sourceImage) {
+          editSource = {
+            data: sourceImage.data,
+            mimeType: sourceImage.mimeType,
+          };
+        } else if (activeImage?.dataUrl.startsWith("data:")) {
+          const commaIdx = activeImage.dataUrl.indexOf(",");
+          if (commaIdx > 0) {
+            editSource = {
+              data: activeImage.dataUrl.slice(commaIdx + 1),
+              mimeType: activeImage.mimeType || "image/png",
+            };
+          }
+        }
+      }
+
       const result = await generateOrEditImage({
         prompt: prompt.trim(),
         model,
         aspectRatio,
         imageSize,
-        sourceImage:
-          mode === "edit" && sourceImage
-            ? { data: sourceImage.data, mimeType: sourceImage.mimeType }
-            : undefined,
-        previousInteractionId:
-          mode === "edit" && !sourceImage ? activeImage?.interactionId : undefined,
+        sourceImage: editSource,
       });
 
       const dataUrl = `data:${result.mimeType};base64,${result.imageBase64}`;
@@ -392,9 +405,19 @@ export function ImageStudio({
           )}
 
           {error && (
-            <div className="rounded-lg border border-red-500/30 bg-red-500/10 p-3 flex items-start gap-2.5 text-xs text-red-700 dark:text-red-300">
-              <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
-              <p className="leading-relaxed">{error}</p>
+            <div className="rounded-lg border border-red-500/30 bg-red-500/10 p-3 space-y-2 text-xs text-red-700 dark:text-red-300">
+              <div className="flex items-start gap-2.5">
+                <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                <p className="leading-relaxed">{error}</p>
+              </div>
+              <button
+                type="button"
+                onClick={handleSubmit}
+                disabled={isLoading || !prompt.trim()}
+                className="text-xs font-semibold text-red-700 dark:text-red-200 underline hover:opacity-80 cursor-pointer"
+              >
+                Try Again
+              </button>
             </div>
           )}
 

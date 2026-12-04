@@ -255,8 +255,12 @@ async function cleanupFile(filePath?: string): Promise<void> {
   }
 }
 
-async function uploadAndWaitForFile(filePath: string, mimeType: string) {
-  let uploaded = await ai.files.upload({
+async function uploadAndWaitForFile(
+  filePath: string,
+  mimeType: string,
+  client: GoogleGenAI = ai
+) {
+  let uploaded = await client.files.upload({
     file: filePath,
     config: { mimeType },
   });
@@ -266,11 +270,11 @@ async function uploadAndWaitForFile(filePath: string, mimeType: string) {
   while (uploaded.state === "PROCESSING" && attempts < maxAttempts) {
     attempts += 1;
     await new Promise((resolve) => setTimeout(resolve, 4000));
-    uploaded = await ai.files.get({ name: uploaded.name || "" });
+    uploaded = await client.files.get({ name: uploaded.name || "" });
   }
 
   if (uploaded.state === "FAILED") {
-    throw new Error("Uploaded media processing failed on the Gemini Files API.");
+    throw new Error("Uploaded media processing failed.");
   }
   return uploaded;
 }
@@ -1120,7 +1124,7 @@ function buildApiRouter(): express.Router {
     }
   });
 
-  // 6. Image Generation & Editing (Interactions API)
+  // 6. Image Generation & Editing (generateContent + imageConfig)
   router.post("/image/generate", async (req, res) => {
     try {
       ensureApiKey();
@@ -1130,12 +1134,13 @@ function buildApiRouter(): express.Router {
         aspectRatio = "1:1",
         imageSize = "1K",
         sourceImage,
-        previousInteractionId,
       } = req.body ?? {};
 
       const trimmedPrompt = String(prompt).trim();
       if (!trimmedPrompt) {
-        res.status(400).json({ error: "Enter a prompt to generate or edit an image." });
+        res
+          .status(400)
+          .json({ error: "Enter a prompt to generate or edit an image." });
         return;
       }
 
@@ -1143,73 +1148,44 @@ function buildApiRouter(): express.Router {
         ? requestedModel
         : "gemini-3.1-flash-lite-image";
 
-      const input =
-        sourceImage?.data && sourceImage?.mimeType
-          ? [
-              {
-                type: "image" as const,
-                data: String(sourceImage.data),
-                mime_type: String(sourceImage.mimeType),
-              },
-              {
-                type: "text" as const,
-                text: trimmedPrompt,
-              },
-            ]
-          : trimmedPrompt;
+      const parts: Array<Record<string, unknown>> = [];
+      if (sourceImage?.data && sourceImage?.mimeType) {
+        parts.push({
+          inlineData: {
+            data: String(sourceImage.data),
+            mimeType: String(sourceImage.mimeType),
+          },
+        });
+      }
+      parts.push({ text: trimmedPrompt });
 
       const imageConfig: Record<string, string> = {
-        aspect_ratio: String(aspectRatio || "1:1"),
+        aspectRatio: String(aspectRatio || "1:1"),
       };
       if (model === "gemini-nano-banana-2.1" && imageSize) {
-        imageConfig.image_size = String(imageSize);
+        imageConfig.imageSize = String(imageSize);
       }
 
-      const params: Record<string, unknown> = {
-        model,
-        input,
-        store: true,
-        response_modalities: ["image", "text"],
-        generation_config: {
-          image_config: imageConfig,
-        },
-      };
+      const response = await withRetry(() =>
+        ai.models.generateContent({
+          model,
+          contents: { parts },
+          config: {
+            imageConfig,
+          },
+        })
+      );
 
-      if (previousInteractionId && !sourceImage?.data) {
-        params.previous_interaction_id = String(previousInteractionId);
-      }
+      let imageBase64 = "";
+      let mimeType = "image/png";
+      let caption = "";
 
-      const interaction = (await v1betaAi.interactions.create(
-        params as Parameters<typeof v1betaAi.interactions.create>[0]
-      )) as {
-        id?: string;
-        output_text?: string | null;
-        output_image?: { data?: string; mime_type?: string } | null;
-        steps?: Array<{ type?: string; content?: Array<Record<string, unknown>> }>;
-      };
-
-      let imageBase64 = interaction.output_image?.data || "";
-      let mimeType = interaction.output_image?.mime_type || "image/png";
-      let caption = interaction.output_text || "";
-
-      if (!imageBase64 && Array.isArray(interaction.steps)) {
-        for (const step of interaction.steps) {
-          if (step.type === "model_output" && Array.isArray(step.content)) {
-            for (const item of step.content) {
-              const contentItem = item as {
-                type?: string;
-                data?: string;
-                mime_type?: string;
-                text?: string;
-              };
-              if (contentItem.type === "image" && contentItem.data) {
-                imageBase64 = contentItem.data;
-                mimeType = contentItem.mime_type || "image/png";
-              } else if (contentItem.type === "text" && contentItem.text) {
-                caption = contentItem.text;
-              }
-            }
-          }
+      for (const part of response.candidates?.[0]?.content?.parts ?? []) {
+        if (part.inlineData?.data) {
+          imageBase64 = part.inlineData.data;
+          mimeType = part.inlineData.mimeType || "image/png";
+        } else if (part.text) {
+          caption = caption ? `${caption}\n${part.text}` : part.text;
         }
       }
 
@@ -1223,7 +1199,6 @@ function buildApiRouter(): express.Router {
         imageBase64,
         mimeType,
         caption,
-        interactionId: interaction.id,
         model,
       });
     } catch (err) {
@@ -1235,7 +1210,64 @@ function buildApiRouter(): express.Router {
     }
   });
 
-  // 7. Video Generation, Image-to-Video, Video Editing & Video Extension (Omni Flash)
+  // Helper to extract video bytes from an Omni Flash interaction (inline base64 or URI download)
+  async function extractVideoBytes(interaction: {
+    output_video?: { data?: string; uri?: string; mime_type?: string } | null;
+    steps?: Array<{ type?: string; content?: Array<Record<string, unknown>> }>;
+  }): Promise<{ videoBase64: string; mimeType: string } | null> {
+    let videoBase64 = interaction.output_video?.data || "";
+    let videoUri = interaction.output_video?.uri || "";
+    let mimeType = interaction.output_video?.mime_type || "video/mp4";
+
+    if (!videoBase64 && !videoUri && Array.isArray(interaction.steps)) {
+      for (const step of interaction.steps) {
+        if (step.type === "model_output" && Array.isArray(step.content)) {
+          for (const item of step.content) {
+            const c = item as {
+              type?: string;
+              data?: string;
+              uri?: string;
+              mime_type?: string;
+            };
+            if (c.type === "video") {
+              if (c.data) {
+                videoBase64 = c.data;
+                mimeType = c.mime_type || "video/mp4";
+              } else if (c.uri) {
+                videoUri = c.uri;
+                mimeType = c.mime_type || "video/mp4";
+              }
+            }
+          }
+        }
+      }
+    }
+
+    if (!videoBase64 && videoUri) {
+      const downloadRes = await fetch(videoUri, {
+        headers: {
+          "x-goog-api-key": process.env.GEMINI_API_KEY || "",
+          "User-Agent": "aistudio-build",
+        },
+      });
+      if (!downloadRes.ok) {
+        throw new Error(
+          `Failed to download generated video (${downloadRes.status}).`
+        );
+      }
+      const arrayBuf = await downloadRes.arrayBuffer();
+      videoBase64 = Buffer.from(arrayBuf).toString("base64");
+      const contentType = downloadRes.headers.get("content-type");
+      if (contentType && contentType.startsWith("video/")) {
+        mimeType = contentType.split(";")[0];
+      }
+    }
+
+    if (!videoBase64) return null;
+    return { videoBase64, mimeType };
+  }
+
+  // 7. Video Generation, Image-to-Video, Video Editing & Video Extension (Omni Flash, background + poll)
   router.post(
     "/video/generate",
     upload.fields([
@@ -1252,8 +1284,11 @@ function buildApiRouter(): express.Router {
       try {
         ensureApiKey();
         const prompt = String(req.body?.prompt || "").trim();
+        const mode = String(req.body?.mode || "text").trim();
         const aspectRatio = String(req.body?.aspectRatio || "16:9");
-        const duration = String(req.body?.duration || "6s");
+        const rawDurationSec = Number(
+          String(req.body?.duration || "6s").replace(/[^0-9]/g, "")
+        );
         const resolution = String(req.body?.resolution || "720p");
         const previousInteractionId = String(
           req.body?.previousInteractionId || ""
@@ -1276,7 +1311,8 @@ function buildApiRouter(): express.Router {
           const vFile = videoFiles[0];
           const uploaded = await uploadAndWaitForFile(
             vFile.path,
-            vFile.mimetype || "video/mp4"
+            vFile.mimetype || "video/mp4",
+            v1betaAi
           );
           inputParts.push({
             type: "video",
@@ -1298,68 +1334,88 @@ function buildApiRouter(): express.Router {
             ? [...inputParts, { type: "text", text: prompt }]
             : prompt;
 
+        const maxSec =
+          mode === "extend" || (mode === "animate" && refImages.length === 2)
+            ? 10
+            : 15;
+        const clampedSec = Math.min(
+          maxSec,
+          Math.max(3, Number.isFinite(rawDurationSec) ? rawDurationSec : 6)
+        );
+        const safeResolution = ["360p", "720p", "1080p", "4k"].includes(
+          resolution
+        )
+          ? resolution
+          : "720p";
+
+        let responseFormat: Record<string, string>;
+        if (mode === "edit") {
+          responseFormat = { type: "video" };
+        } else if (mode === "extend") {
+          responseFormat = {
+            type: "video",
+            duration: `${clampedSec}s`,
+          };
+        } else {
+          responseFormat = {
+            type: "video",
+            aspect_ratio: aspectRatio === "9:16" ? "9:16" : "16:9",
+            duration: `${clampedSec}s`,
+            resolution: safeResolution,
+          };
+        }
+
         const params: Record<string, unknown> = {
           model: "gemini-omni-1.2-flash",
           input,
-          background: false,
+          background: true,
           store: true,
           stream: false,
-          response_format: {
-            type: "video",
-            aspect_ratio: aspectRatio === "9:16" ? "9:16" : "16:9",
-            duration,
-            resolution,
-          },
+          response_format: responseFormat,
         };
 
         if (previousInteractionId && videoFiles.length === 0) {
           params.previous_interaction_id = previousInteractionId;
         }
 
-        const interaction = (await v1betaAi.interactions.create(
-          params as Parameters<typeof v1betaAi.interactions.create>[0],
-          { timeout: 300000 }
+        const interaction = (await withRetry(() =>
+          v1betaAi.interactions.create(
+            params as Parameters<typeof v1betaAi.interactions.create>[0]
+          )
         )) as {
           id?: string;
+          status?: string;
+          error?: { message?: string } | string;
           output_video?: { data?: string; uri?: string; mime_type?: string } | null;
           steps?: Array<{ type?: string; content?: Array<Record<string, unknown>> }>;
         };
 
-        const videoPart = interaction.output_video as
-          | { data?: string; uri?: string; mime_type?: string }
-          | null
-          | undefined;
-
-        let videoBase64 = videoPart?.data || "";
-        let mimeType = videoPart?.mime_type || "video/mp4";
-
-        if (!videoBase64 && Array.isArray(interaction.steps)) {
-          for (const step of interaction.steps) {
-            if (step.type === "model_output" && Array.isArray(step.content)) {
-              for (const item of step.content) {
-                const c = item as {
-                  type?: string;
-                  data?: string;
-                  mime_type?: string;
-                };
-                if (c.type === "video" && c.data) {
-                  videoBase64 = c.data;
-                  mimeType = c.mime_type || "video/mp4";
-                }
-              }
-            }
-          }
+        if (interaction.status === "failed") {
+          const errMsg =
+            typeof interaction.error === "string"
+              ? interaction.error
+              : interaction.error?.message || "Video generation failed.";
+          throw new Error(errMsg);
         }
 
-        if (!videoBase64) {
-          throw new Error(
-            "Video generation completed without inline video bytes."
-          );
+        const extracted = await extractVideoBytes(interaction);
+        if (extracted) {
+          res.json({
+            status: "completed",
+            videoBase64: extracted.videoBase64,
+            mimeType: extracted.mimeType,
+            interactionId: interaction.id,
+            model: "gemini-omni-1.2-flash",
+          });
+          return;
+        }
+
+        if (!interaction.id) {
+          throw new Error("Video task did not return a valid interaction ID.");
         }
 
         res.json({
-          videoBase64,
-          mimeType,
+          status: interaction.status || "in_progress",
           interactionId: interaction.id,
           model: "gemini-omni-1.2-flash",
         });
@@ -1374,6 +1430,77 @@ function buildApiRouter(): express.Router {
       }
     }
   );
+
+  // 7b. Poll Background Video Generation Status
+  router.get("/video/status/:interactionId", async (req, res) => {
+    try {
+      ensureApiKey();
+      const interactionId = String(req.params.interactionId || "").trim();
+      if (!interactionId) {
+        res.status(400).json({ error: "Missing interaction ID." });
+        return;
+      }
+
+      const interaction = (await withRetry(() =>
+        v1betaAi.interactions.get(interactionId)
+      )) as {
+        id?: string;
+        status?: string;
+        error?: { message?: string } | string;
+        output_video?: { data?: string; uri?: string; mime_type?: string } | null;
+        steps?: Array<{ type?: string; content?: Array<Record<string, unknown>> }>;
+      };
+
+      const status = String(interaction.status || "in_progress").toLowerCase();
+
+      if (status === "failed" || status === "cancelled") {
+        const rawErr =
+          typeof interaction.error === "string"
+            ? interaction.error
+            : interaction.error?.message ||
+              (interaction.error ? JSON.stringify(interaction.error) : "") ||
+              "Video generation requires a billing-enabled API key or could not be completed for this prompt.";
+        const formatted = formatGeminiError(new Error(rawErr));
+        res.status(formatted.status).json({
+          status,
+          error: formatted.message,
+          needsPaidKey: formatted.needsPaidKey,
+        });
+        return;
+      }
+
+      if (status === "completed") {
+        const extracted = await extractVideoBytes(interaction);
+        if (!extracted) {
+          res.status(500).json({
+            status: "failed",
+            error: "Video finished rendering without playable media output.",
+          });
+          return;
+        }
+        res.json({
+          status: "completed",
+          videoBase64: extracted.videoBase64,
+          mimeType: extracted.mimeType,
+          interactionId: interaction.id || interactionId,
+          model: "gemini-omni-1.2-flash",
+        });
+        return;
+      }
+
+      res.json({
+        status,
+        interactionId: interaction.id || interactionId,
+        model: "gemini-omni-1.2-flash",
+      });
+    } catch (err) {
+      const formatted = formatGeminiError(err);
+      res.status(formatted.status).json({
+        error: formatted.message,
+        needsPaidKey: formatted.needsPaidKey,
+      });
+    }
+  });
 
   // 8. Autonomous Self-Learning Agent Run (SSE Multi-Step Tool Loop + Hybrid Search + Post-Run Reflection)
   router.post("/agent/run", async (req, res) => {

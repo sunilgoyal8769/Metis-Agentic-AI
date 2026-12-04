@@ -63,6 +63,8 @@ export function VideoStudio({
   const [activeTakeId, setActiveTakeId] = useState<string | null>(null);
   const [chainFromActive, setChainFromActive] = useState(false);
   const [isLoading, setIsLoading] = useState(false);
+  const [renderStatus, setRenderStatus] = useState<string>("queued");
+  const [elapsedSec, setElapsedSec] = useState(0);
   const [error, setError] = useState<string | null>(null);
 
   const imageInputRef = useRef<HTMLInputElement | null>(null);
@@ -97,6 +99,8 @@ export function VideoStudio({
   const handleGenerate = async () => {
     if (!prompt.trim() || isLoading) return;
     setIsLoading(true);
+    setRenderStatus("submitting");
+    setElapsedSec(0);
     setError(null);
 
     try {
@@ -110,6 +114,7 @@ export function VideoStudio({
           mode === "extend" && !prompt.toLowerCase().includes("extend") && !prompt.toLowerCase().includes("continue")
             ? `Continue the scene seamlessly: ${prompt.trim()}`
             : prompt.trim(),
+        mode,
         aspectRatio,
         duration: `${effectiveDuration}s`,
         resolution,
@@ -122,6 +127,10 @@ export function VideoStudio({
             ? uploadedVideo?.file
             : undefined,
         previousInteractionId: useChain ? activeTake?.interactionId : undefined,
+        onProgress: (status, elapsed) => {
+          setRenderStatus(status);
+          setElapsedSec(elapsed);
+        },
       });
 
       const dataUrl = `data:${result.mimeType};base64,${result.videoBase64}`;
@@ -420,9 +429,19 @@ export function VideoStudio({
           </div>
 
           {error && (
-            <div className="rounded-lg border border-red-500/30 bg-red-500/10 p-3 flex items-start gap-2.5 text-xs text-red-700 dark:text-red-300">
-              <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
-              <p className="leading-relaxed">{error}</p>
+            <div className="rounded-lg border border-red-500/30 bg-red-500/10 p-3 space-y-2 text-xs text-red-700 dark:text-red-300">
+              <div className="flex items-start gap-2.5">
+                <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                <p className="leading-relaxed">{error}</p>
+              </div>
+              <button
+                type="button"
+                onClick={handleGenerate}
+                disabled={isLoading || !prompt.trim()}
+                className="text-xs font-semibold text-red-700 dark:text-red-200 underline hover:opacity-80 cursor-pointer"
+              >
+                Try Again
+              </button>
             </div>
           )}
 
@@ -555,6 +574,9 @@ export function VideoStudio({
                   <p className="text-xs text-neutral-500 leading-relaxed">
                     Metis renders temporal motion at {resolution} (
                     {effectiveDuration}s). Complex scenes can take 1–3 minutes.
+                  </p>
+                  <p className="text-[11px] font-mono tabular-nums text-neutral-500">
+                    {renderStatus.replace(/_/g, " ")} · {elapsedSec}s elapsed
                   </p>
                 </div>
               ) : activeTake ? (

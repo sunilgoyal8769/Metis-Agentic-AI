@@ -253,12 +253,15 @@ export async function generateOrEditImage(payload: {
 
 export async function generateOrEditVideo(payload: {
   prompt: string;
+  mode?: "text" | "animate" | "edit" | "extend";
   aspectRatio: "16:9" | "9:16";
   duration: string;
   resolution: "360p" | "720p" | "1080p" | "4k";
   videoFile?: File | null;
   referenceImages?: File[];
   previousInteractionId?: string;
+  onProgress?: (status: string, elapsedSec: number) => void;
+  signal?: AbortSignal;
 }): Promise<{
   videoBase64: string;
   mimeType: string;
@@ -267,6 +270,9 @@ export async function generateOrEditVideo(payload: {
 }> {
   const form = new FormData();
   form.append("prompt", payload.prompt);
+  if (payload.mode) {
+    form.append("mode", payload.mode);
+  }
   form.append("aspectRatio", payload.aspectRatio);
   form.append("duration", payload.duration);
   form.append("resolution", payload.resolution);
@@ -282,9 +288,11 @@ export async function generateOrEditVideo(payload: {
     }
   }
 
+  const startedAt = Date.now();
   const res = await fetch("/api/video/generate", {
     method: "POST",
     body: form,
+    signal: payload.signal,
   });
   const data = await res.json();
   if (!res.ok) {
@@ -292,7 +300,73 @@ export async function generateOrEditVideo(payload: {
       needsPaidKey: Boolean(data.needsPaidKey),
     });
   }
-  return data;
+
+  if (data.videoBase64) {
+    return {
+      videoBase64: data.videoBase64,
+      mimeType: data.mimeType || "video/mp4",
+      interactionId: data.interactionId,
+      model: data.model || "gemini-omni-1.2-flash",
+    };
+  }
+
+  const interactionId = String(data.interactionId || "");
+  if (!interactionId) {
+    throw new Error("Video job did not return a tracking ID.");
+  }
+
+  payload.onProgress?.(data.status || "in_progress", 0);
+
+  const maxPollMs = 6 * 60 * 1000;
+  while (Date.now() - startedAt < maxPollMs) {
+    await new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(resolve, 4000);
+      if (payload.signal) {
+        if (payload.signal.aborted) {
+          clearTimeout(timer);
+          reject(new DOMException("Aborted", "AbortError"));
+          return;
+        }
+        payload.signal.addEventListener(
+          "abort",
+          () => {
+            clearTimeout(timer);
+            reject(new DOMException("Aborted", "AbortError"));
+          },
+          { once: true }
+        );
+      }
+    });
+
+    const elapsedSec = Math.floor((Date.now() - startedAt) / 1000);
+    const pollRes = await fetch(
+      `/api/video/status/${encodeURIComponent(interactionId)}`,
+      { signal: payload.signal }
+    );
+    const pollData = await pollRes.json();
+
+    if (!pollRes.ok) {
+      throw Object.assign(
+        new Error(pollData.error || "Video generation failed."),
+        { needsPaidKey: Boolean(pollData.needsPaidKey) }
+      );
+    }
+
+    if (pollData.status === "completed" && pollData.videoBase64) {
+      return {
+        videoBase64: pollData.videoBase64,
+        mimeType: pollData.mimeType || "video/mp4",
+        interactionId: pollData.interactionId || interactionId,
+        model: pollData.model || "gemini-omni-1.2-flash",
+      };
+    }
+
+    payload.onProgress?.(pollData.status || "in_progress", elapsedSec);
+  }
+
+  throw new Error(
+    "Video generation timed out after 6 minutes. Try a shorter duration or lower resolution."
+  );
 }
 
 export async function analyzeMedia(payload: {
