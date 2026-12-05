@@ -52,7 +52,7 @@ export function AnalyzeStudio({
   const [previewUrl, setPreviewUrl] = useState<string | null>(null);
   const [textContent, setTextContent] = useState("");
   const [mode, setMode] = useState("deep");
-  const [model, setModel] = useState<TextModelId>("gemini-4-hydrogen");
+  const [model, setModel] = useState<TextModelId>("gemini-3.1-flash-lite");
   const [question, setQuestion] = useState("");
   const [result, setResult] = useState<{
     analysis: string;

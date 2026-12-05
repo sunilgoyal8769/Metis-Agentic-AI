@@ -86,8 +86,8 @@ export function AgentStudio({
 }: AgentStudioProps) {
   const [view, setView] = useState<"runs" | "memory">("runs");
   const [goal, setGoal] = useState("");
-  const [model, setModel] = useState<TextModelId>("gemini-4-hydrogen");
-  const [useSearch, setUseSearch] = useState(true);
+  const [model, setModel] = useState<TextModelId>("gemini-3.1-flash-lite");
+  const [useSearch, setUseSearch] = useState(false);
   const [autoLearn, setAutoLearn] = useState(true);
 
   const [runs, setRuns] = useState<AgentRunRecord[]>([]);

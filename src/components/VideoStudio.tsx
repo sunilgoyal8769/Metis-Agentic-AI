@@ -12,6 +12,10 @@ import {
 } from "lucide-react";
 import { useEffect, useRef, useState, type ChangeEvent } from "react";
 import { downloadDataUrl, generateOrEditVideo } from "../lib/api";
+import {
+  extractKeyframesFromVideoSource,
+  renderVideoBlueprintToWebm,
+} from "../lib/mediaRenderer";
 import type { GeneratedAsset } from "../types/metis";
 
 interface VideoStudioProps {
@@ -99,7 +103,7 @@ export function VideoStudio({
   const handleGenerate = async () => {
     if (!prompt.trim() || isLoading) return;
     setIsLoading(true);
-    setRenderStatus("submitting");
+    setRenderStatus("Directing storyboard scenes");
     setElapsedSec(0);
     setError(null);
 
@@ -107,38 +111,68 @@ export function VideoStudio({
       const useChain =
         (mode === "edit" || mode === "extend") &&
         chainFromActive &&
-        activeTake?.interactionId;
+        Boolean(activeTake?.dataUrl);
 
+      let refsToSend: File[] =
+        mode === "animate" || (mode === "edit" && referenceImages.length > 0)
+          ? referenceImages.map((r) => r.file)
+          : [];
+
+      if ((mode === "edit" || mode === "extend") && refsToSend.length === 0) {
+        const videoSrc = useChain
+          ? activeTake?.dataUrl
+          : uploadedVideo?.previewUrl;
+        if (videoSrc) {
+          setRenderStatus("Extracting clip keyframes");
+          refsToSend = await extractKeyframesFromVideoSource(videoSrc, 3);
+        }
+      }
+
+      setRenderStatus("Directing motion & framing");
       const result = await generateOrEditVideo({
         prompt:
-          mode === "extend" && !prompt.toLowerCase().includes("extend") && !prompt.toLowerCase().includes("continue")
+          mode === "extend" &&
+          !prompt.toLowerCase().includes("extend") &&
+          !prompt.toLowerCase().includes("continue")
             ? `Continue the scene seamlessly: ${prompt.trim()}`
             : prompt.trim(),
         mode,
         aspectRatio,
         duration: `${effectiveDuration}s`,
         resolution,
-        referenceImages:
-          mode === "animate" || (mode === "edit" && referenceImages.length > 0)
-            ? referenceImages.map((r) => r.file)
-            : undefined,
+        referenceImages: refsToSend.length > 0 ? refsToSend : undefined,
         videoFile:
           (mode === "edit" || mode === "extend") && !useChain
             ? uploadedVideo?.file
             : undefined,
         previousInteractionId: useChain ? activeTake?.interactionId : undefined,
-        onProgress: (status, elapsed) => {
-          setRenderStatus(status);
-          setElapsedSec(elapsed);
-        },
       });
 
-      const dataUrl = `data:${result.mimeType};base64,${result.videoBase64}`;
+      let dataUrl = "";
+      let finalMime = result.mimeType || "video/webm";
+
+      if (result.blueprint) {
+        setRenderStatus("Encoding 30fps video");
+        const rendered = await renderVideoBlueprintToWebm(
+          result.blueprint,
+          (percent, sceneIdx, totalScenes) => {
+            setRenderStatus(`Encoding scene ${sceneIdx}/${totalScenes}`);
+            setElapsedSec(percent);
+          }
+        );
+        dataUrl = rendered.dataUrl;
+        finalMime = rendered.mimeType;
+      } else if (result.videoBase64) {
+        dataUrl = `data:${finalMime};base64,${result.videoBase64}`;
+      } else {
+        throw new Error("Video renderer did not return media output.");
+      }
+
       const newTake: VideoTake = {
         id: crypto.randomUUID(),
         prompt: prompt.trim(),
         dataUrl,
-        mimeType: result.mimeType,
+        mimeType: finalMime,
         interactionId: result.interactionId,
         aspectRatio,
         duration: `${effectiveDuration}s`,
@@ -155,7 +189,7 @@ export function VideoStudio({
         title: prompt.trim().slice(0, 48),
         prompt: prompt.trim(),
         dataUrl,
-        mimeType: result.mimeType,
+        mimeType: finalMime,
         model: result.model,
         createdAt: Date.now(),
         meta: `${aspectRatio} · ${effectiveDuration}s · ${resolution}`,
@@ -552,13 +586,13 @@ export function VideoStudio({
                     onClick={() =>
                       downloadDataUrl(
                         activeTake.dataUrl,
-                        `metis-video-${activeTake.id.slice(0, 6)}.mp4`
+                        `metis-video-${activeTake.id.slice(0, 6)}.${activeTake.mimeType.includes("mp4") ? "mp4" : "webm"}`
                       )
                     }
                     className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-neutral-900 dark:bg-white text-white dark:text-neutral-950 hover:opacity-90 transition-opacity cursor-pointer"
                   >
                     <Download className="w-3.5 h-3.5" />
-                    <span>Export MP4</span>
+                    <span>Export Video</span>
                   </button>
                 </div>
               )}
@@ -572,11 +606,12 @@ export function VideoStudio({
                     Generating video frames...
                   </p>
                   <p className="text-xs text-neutral-500 leading-relaxed">
-                    Metis renders temporal motion at {resolution} (
-                    {effectiveDuration}s). Complex scenes can take 1–3 minutes.
+                    Metis directs and encodes motion at {resolution} (
+                    {effectiveDuration}s).
                   </p>
                   <p className="text-[11px] font-mono tabular-nums text-neutral-500">
-                    {renderStatus.replace(/_/g, " ")} · {elapsedSec}s elapsed
+                    {renderStatus}
+                    {elapsedSec > 0 ? ` · ${elapsedSec}%` : ""}
                   </p>
                 </div>
               ) : activeTake ? (

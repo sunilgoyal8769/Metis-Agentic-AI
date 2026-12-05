@@ -12,6 +12,7 @@ import {
 } from "lucide-react";
 import { useEffect, useRef, useState, type ChangeEvent } from "react";
 import { downloadDataUrl, fileToBase64, generateOrEditImage } from "../lib/api";
+import { applyAiImageEditRecipe } from "../lib/mediaRenderer";
 import { CURATED_STUDIO_VISUALS, type GeneratedAsset } from "../types/metis";
 
 interface ImageStudioProps {
@@ -130,12 +131,14 @@ export function ImageStudio({
 
     try {
       let editSource: { data: string; mimeType: string } | undefined;
+      let editSourceDataUrl = "";
       if (mode === "edit") {
         if (sourceImage) {
           editSource = {
             data: sourceImage.data,
             mimeType: sourceImage.mimeType,
           };
+          editSourceDataUrl = sourceImage.dataUrl;
         } else if (activeImage?.dataUrl.startsWith("data:")) {
           const commaIdx = activeImage.dataUrl.indexOf(",");
           if (commaIdx > 0) {
@@ -143,8 +146,32 @@ export function ImageStudio({
               data: activeImage.dataUrl.slice(commaIdx + 1),
               mimeType: activeImage.mimeType || "image/png",
             };
+            editSourceDataUrl = activeImage.dataUrl;
           }
         }
+      }
+
+      // If editing an SVG canvas, rasterize it to PNG first so multimodal vision inspects clean pixels
+      if (editSource && editSource.mimeType.includes("svg") && editSourceDataUrl) {
+        const rasterized = await applyAiImageEditRecipe(editSourceDataUrl, {
+          filter: {
+            brightness: 100,
+            contrast: 100,
+            saturate: 100,
+            sepia: 0,
+            grayscale: 0,
+            hueRotate: 0,
+            vignette: 0,
+            tintColor: "#000000",
+            tintOpacity: 0,
+          },
+        });
+        const idx = rasterized.dataUrl.indexOf(",");
+        editSource = {
+          data: idx > 0 ? rasterized.dataUrl.slice(idx + 1) : editSource.data,
+          mimeType: "image/png",
+        };
+        editSourceDataUrl = rasterized.dataUrl;
       }
 
       const result = await generateOrEditImage({
@@ -155,10 +182,25 @@ export function ImageStudio({
         sourceImage: editSource,
       });
 
-      const dataUrl = `data:${result.mimeType};base64,${result.imageBase64}`;
+      let finalDataUrl = "";
+      let finalMime = result.mimeType || "image/png";
+
+      if (result.editRecipe && editSourceDataUrl) {
+        const composited = await applyAiImageEditRecipe(
+          editSourceDataUrl,
+          result.editRecipe
+        );
+        finalDataUrl = composited.dataUrl;
+        finalMime = composited.mimeType;
+      } else if (result.imageBase64) {
+        finalDataUrl = `data:${finalMime};base64,${result.imageBase64}`;
+      } else {
+        throw new Error("No image data returned.");
+      }
+
       setActiveImage({
-        dataUrl,
-        mimeType: result.mimeType,
+        dataUrl: finalDataUrl,
+        mimeType: finalMime,
         caption: result.caption,
         interactionId: result.interactionId,
         model: result.model,
@@ -171,13 +213,11 @@ export function ImageStudio({
         kind: "image",
         title: prompt.trim().slice(0, 48),
         prompt: prompt.trim(),
-        dataUrl,
-        mimeType: result.mimeType,
+        dataUrl: finalDataUrl,
+        mimeType: finalMime,
         model: result.model,
         createdAt: Date.now(),
-        meta: `${aspectRatio} · ${
-          model === "gemini-nano-banana-2.1" ? imageSize : "Standard"
-        }`,
+        meta: `${aspectRatio} · ${mode === "edit" ? "AI Edit" : "Metis Vision"}`,
         interactionId: result.interactionId,
       });
     } catch (err) {

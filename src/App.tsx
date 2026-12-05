@@ -40,7 +40,7 @@ function createFreshSession(): ChatSession {
     id: crypto.randomUUID(),
     title: "New dialogue",
     updatedAt: Date.now(),
-    model: "gemini-4-hydrogen",
+    model: "gemini-3.1-flash-lite",
     thinkingLevel: "auto",
     useSearch: false,
     useUrlContext: false,

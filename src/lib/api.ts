@@ -9,6 +9,7 @@ import type {
   TextModelId,
   ThinkingDepth,
 } from "../types/metis";
+import type { AiImageEditRecipe, VideoBlueprint } from "./mediaRenderer";
 
 export interface ApiErrorInfo {
   message: string;
@@ -231,8 +232,9 @@ export async function generateOrEditImage(payload: {
   sourceImage?: { data: string; mimeType: string };
   previousInteractionId?: string;
 }): Promise<{
-  imageBase64: string;
-  mimeType: string;
+  imageBase64?: string;
+  mimeType?: string;
+  editRecipe?: AiImageEditRecipe;
   caption: string;
   interactionId?: string;
   model: string;
@@ -263,8 +265,9 @@ export async function generateOrEditVideo(payload: {
   onProgress?: (status: string, elapsedSec: number) => void;
   signal?: AbortSignal;
 }): Promise<{
-  videoBase64: string;
-  mimeType: string;
+  videoBase64?: string;
+  mimeType?: string;
+  blueprint?: VideoBlueprint;
   interactionId?: string;
   model: string;
 }> {
@@ -288,7 +291,6 @@ export async function generateOrEditVideo(payload: {
     }
   }
 
-  const startedAt = Date.now();
   const res = await fetch("/api/video/generate", {
     method: "POST",
     body: form,
@@ -301,72 +303,20 @@ export async function generateOrEditVideo(payload: {
     });
   }
 
-  if (data.videoBase64) {
+  if (data.blueprint) {
     return {
-      videoBase64: data.videoBase64,
-      mimeType: data.mimeType || "video/mp4",
+      blueprint: data.blueprint as VideoBlueprint,
       interactionId: data.interactionId,
-      model: data.model || "gemini-omni-1.2-flash",
+      model: data.model || "metis-cinema",
     };
   }
 
-  const interactionId = String(data.interactionId || "");
-  if (!interactionId) {
-    throw new Error("Video job did not return a tracking ID.");
-  }
-
-  payload.onProgress?.(data.status || "in_progress", 0);
-
-  const maxPollMs = 6 * 60 * 1000;
-  while (Date.now() - startedAt < maxPollMs) {
-    await new Promise<void>((resolve, reject) => {
-      const timer = setTimeout(resolve, 4000);
-      if (payload.signal) {
-        if (payload.signal.aborted) {
-          clearTimeout(timer);
-          reject(new DOMException("Aborted", "AbortError"));
-          return;
-        }
-        payload.signal.addEventListener(
-          "abort",
-          () => {
-            clearTimeout(timer);
-            reject(new DOMException("Aborted", "AbortError"));
-          },
-          { once: true }
-        );
-      }
-    });
-
-    const elapsedSec = Math.floor((Date.now() - startedAt) / 1000);
-    const pollRes = await fetch(
-      `/api/video/status/${encodeURIComponent(interactionId)}`,
-      { signal: payload.signal }
-    );
-    const pollData = await pollRes.json();
-
-    if (!pollRes.ok) {
-      throw Object.assign(
-        new Error(pollData.error || "Video generation failed."),
-        { needsPaidKey: Boolean(pollData.needsPaidKey) }
-      );
-    }
-
-    if (pollData.status === "completed" && pollData.videoBase64) {
-      return {
-        videoBase64: pollData.videoBase64,
-        mimeType: pollData.mimeType || "video/mp4",
-        interactionId: pollData.interactionId || interactionId,
-        model: pollData.model || "gemini-omni-1.2-flash",
-      };
-    }
-
-    payload.onProgress?.(pollData.status || "in_progress", elapsedSec);
-  }
-
-  throw new Error(
-    "Video generation timed out after 6 minutes. Try a shorter duration or lower resolution."
-  );
+  return {
+    videoBase64: data.videoBase64,
+    mimeType: data.mimeType || "video/mp4",
+    interactionId: data.interactionId,
+    model: data.model || "metis-cinema",
+  };
 }
 
 export async function analyzeMedia(payload: {

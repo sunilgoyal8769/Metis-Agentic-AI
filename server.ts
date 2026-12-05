@@ -11,6 +11,12 @@ import {
   ThinkingLevel,
   Type,
 } from "@google/genai";
+import {
+  getAspectDimensions,
+  sanitizeSvgMarkup,
+  synthesizeScoreToWavBase64,
+  type AiMusicScore,
+} from "./server/mediaEngine.ts";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -101,6 +107,21 @@ function isTransientError(err: unknown): boolean {
     raw.includes("DEADLINE_EXCEEDED") ||
     raw.includes("ECONNRESET")
   );
+}
+
+function isQuotaOrRateError(err: unknown): boolean {
+  const raw = err instanceof Error ? err.message : String(err);
+  return (
+    /\b(429|403)\b/.test(raw) ||
+    raw.includes("RESOURCE_EXHAUSTED") ||
+    raw.includes("quota") ||
+    raw.includes("billing") ||
+    raw.includes("PERMISSION_DENIED")
+  );
+}
+
+function isFailoverError(err: unknown): boolean {
+  return isTransientError(err) || isQuotaOrRateError(err);
 }
 
 async function withRetry<T>(
@@ -227,22 +248,28 @@ function resolveThinkingLevel(
   return undefined;
 }
 
-const ALLOWED_TEXT_MODELS = new Set([
-  "gemini-4-hydrogen",
+const FREE_TEXT_MODELS = new Set([
   "gemini-3.1-flash-lite",
-  "gemini-4-neon",
-  "gemini-4-carbon",
+  "gemini-4-hydrogen",
 ]);
 
-const ALLOWED_IMAGE_MODELS = new Set([
-  "gemini-3.1-flash-lite-image",
-  "gemini-nano-banana-2.1",
-]);
+function resolveFreeTextModel(requested?: string): string {
+  if (requested && FREE_TEXT_MODELS.has(requested)) {
+    return requested;
+  }
+  // Map any paid-only tier selections cleanly to free-tier models
+  if (requested === "gemini-4-neon" || requested === "gemini-4-carbon") {
+    return "gemini-4-hydrogen";
+  }
+  return "gemini-3.1-flash-lite";
+}
 
-const ALLOWED_MUSIC_MODELS = new Set([
-  "lyria-3-clip-preview",
-  "lyria-3-pro-preview",
-]);
+function buildTextCandidateList(primary: string): string[] {
+  const resolved = resolveFreeTextModel(primary);
+  return resolved === "gemini-3.1-flash-lite"
+    ? ["gemini-3.1-flash-lite", "gemini-4-hydrogen"]
+    : ["gemini-4-hydrogen", "gemini-3.1-flash-lite"];
+}
 
 const ALLOWED_VOICES = new Set(["Kore", "Puck", "Charon", "Fenrir", "Zephyr"]);
 
@@ -558,7 +585,7 @@ function buildApiRouter(): express.Router {
       ensureApiKey();
       const {
         messages = [],
-        model: requestedModel = "gemini-4-hydrogen",
+        model: requestedModel = "gemini-3.1-flash-lite",
         thinkingLevel = "auto",
         useSearch = false,
         useUrlContext = false,
@@ -566,9 +593,7 @@ function buildApiRouter(): express.Router {
         memories = [],
       } = req.body ?? {};
 
-      const model = ALLOWED_TEXT_MODELS.has(requestedModel)
-        ? requestedModel
-        : "gemini-4-hydrogen";
+      const model = resolveFreeTextModel(requestedModel);
 
       if (!Array.isArray(messages) || messages.length === 0) {
         sendEvent({ type: "error", message: "Message list cannot be empty." });
@@ -612,12 +637,12 @@ function buildApiRouter(): express.Router {
         }
       );
 
-      const tools: Array<Record<string, unknown>> = [];
-      if (useSearch) tools.push({ googleSearch: {} });
-      if (useUrlContext) tools.push({ urlContext: {} });
-
       const memoryContext = formatMemoryBlock(memories);
-      const buildConfigForModel = (targetModel: string) => {
+      const buildConfigForModel = (
+        targetModel: string,
+        allowSearch: boolean,
+        allowUrl: boolean
+      ) => {
         const resolvedThinking = resolveThinkingLevel(
           targetModel,
           thinkingLevel
@@ -638,30 +663,53 @@ function buildApiRouter(): express.Router {
         if (resolvedThinking) {
           cfg.thinkingConfig = { thinkingLevel: resolvedThinking };
         }
-        if (tools.length > 0) {
-          cfg.tools = tools;
+        const activeTools: Array<Record<string, unknown>> = [];
+        if (allowSearch) activeTools.push({ googleSearch: {} });
+        if (allowUrl) activeTools.push({ urlContext: {} });
+        if (activeTools.length > 0) {
+          cfg.tools = activeTools;
         }
         return cfg;
       };
 
-      const candidateModels =
-        model === "gemini-3.1-flash-lite"
-          ? [model]
-          : [model, "gemini-3.1-flash-lite"];
+      const candidateModels = buildTextCandidateList(model);
+      const attempts: Array<{
+        candidate: string;
+        allowSearch: boolean;
+        allowUrl: boolean;
+      }> = [];
+      for (const candidate of candidateModels) {
+        attempts.push({
+          candidate,
+          allowSearch: Boolean(useSearch),
+          allowUrl: Boolean(useUrlContext),
+        });
+      }
+      if (useSearch || useUrlContext) {
+        attempts.push({
+          candidate: "gemini-3.1-flash-lite",
+          allowSearch: false,
+          allowUrl: false,
+        });
+      }
 
       const sourcesMap = new Map<string, { title: string; uri: string }>();
       let usedModel = model;
       let streamedSuccessfully = false;
       let lastStreamErr: unknown;
 
-      for (const candidate of candidateModels) {
+      for (const attempt of attempts) {
         let yieldedAnyChunk = false;
         try {
           await withRetry(async () => {
             const stream = await ai.models.generateContentStream({
-              model: candidate,
+              model: attempt.candidate,
               contents,
-              config: buildConfigForModel(candidate),
+              config: buildConfigForModel(
+                attempt.candidate,
+                attempt.allowSearch,
+                attempt.allowUrl
+              ),
             });
 
             for await (const chunk of stream) {
@@ -685,12 +733,12 @@ function buildApiRouter(): express.Router {
               }
             }
           });
-          usedModel = candidate;
+          usedModel = attempt.candidate;
           streamedSuccessfully = true;
           break;
         } catch (err) {
           lastStreamErr = err;
-          if (!yieldedAnyChunk && isTransientError(err)) {
+          if (!yieldedAnyChunk && isFailoverError(err)) {
             continue;
           }
           throw err;
@@ -729,10 +777,8 @@ function buildApiRouter(): express.Router {
       ensureApiKey();
       const prompt = String(req.body?.prompt || "").trim();
       const mode = String(req.body?.mode || "deep");
-      const requestedModel = String(req.body?.model || "gemini-4-hydrogen");
-      const model = ALLOWED_TEXT_MODELS.has(requestedModel)
-        ? requestedModel
-        : "gemini-4-hydrogen";
+      const requestedModel = String(req.body?.model || "gemini-3.1-flash-lite");
+      const model = resolveFreeTextModel(requestedModel);
 
       const modeInstructions: Record<string, string> = {
         deep: "Provide a comprehensive, well-structured multimodal breakdown covering primary subjects, subtle details, context, mood/tone, and actionable takeaways.",
@@ -791,10 +837,7 @@ function buildApiRouter(): express.Router {
 
       parts.push({ text: combinedPrompt });
 
-      const candidateModels =
-        model === "gemini-3.1-flash-lite"
-          ? [model]
-          : [model, "gemini-3.1-flash-lite"];
+      const candidateModels = buildTextCandidateList(model);
 
       let response;
       let usedModel = model;
@@ -815,7 +858,7 @@ function buildApiRouter(): express.Router {
           break;
         } catch (err) {
           lastErr = err;
-          if (isTransientError(err)) continue;
+          if (isFailoverError(err)) continue;
           throw err;
         }
       }
@@ -1018,19 +1061,41 @@ function buildApiRouter(): express.Router {
         );
       }
 
-      const response = await ttsAi.models.generateContent({
-        model: "gemini-3.5-transcribe",
-        contents: {
-          parts: [
-            { inlineData: { mimeType, data: base64Audio } },
-            { text: promptParts.join(" ") },
-          ],
-        },
-      });
+      let transcriptText = "";
+      let usedModel = "gemini-3.5-transcribe";
+      try {
+        const response = await withRetry(() =>
+          ttsAi.models.generateContent({
+            model: "gemini-3.5-transcribe",
+            contents: {
+              parts: [
+                { inlineData: { mimeType, data: base64Audio } },
+                { text: promptParts.join(" ") },
+              ],
+            },
+          })
+        );
+        transcriptText = response.text || "";
+      } catch (primaryErr) {
+        if (!isFailoverError(primaryErr)) throw primaryErr;
+        const fallbackResp = await withRetry(() =>
+          ai.models.generateContent({
+            model: "gemini-3.1-flash-lite",
+            contents: {
+              parts: [
+                { inlineData: { mimeType, data: base64Audio } },
+                { text: promptParts.join(" ") },
+              ],
+            },
+          })
+        );
+        transcriptText = fallbackResp.text || "";
+        usedModel = "gemini-3.1-flash-lite";
+      }
 
       res.json({
-        transcript: response.text || "",
-        model: "gemini-3.5-transcribe",
+        transcript: transcriptText,
+        model: usedModel,
       });
     } catch (err) {
       const formatted = formatGeminiError(err);
@@ -1043,13 +1108,13 @@ function buildApiRouter(): express.Router {
     }
   });
 
-  // 5. Music Composition (Lyria Clip / Lyria Pro)
+  // 5. AI Music Composition + Real Stereo WAV Synthesis (100% Free-Tier)
   router.post("/audio/music", async (req, res) => {
     try {
       ensureApiKey();
       const {
         prompt = "",
-        model: requestedModel = "lyria-3-clip-preview",
+        model: requestedLength = "lyria-3-clip-preview",
         referenceImage,
       } = req.body ?? {};
 
@@ -1059,61 +1124,133 @@ function buildApiRouter(): express.Router {
         return;
       }
 
-      const model = ALLOWED_MUSIC_MODELS.has(requestedModel)
-        ? requestedModel
-        : "lyria-3-clip-preview";
-
-      const contents =
-        referenceImage?.data && referenceImage?.mimeType
-          ? {
-              parts: [
-                { text: trimmedPrompt },
-                {
-                  inlineData: {
-                    data: referenceImage.data,
-                    mimeType: referenceImage.mimeType,
-                  },
-                },
-              ],
-            }
-          : trimmedPrompt;
-
-      const stream = await ai.models.generateContentStream({
-        model,
-        contents,
+      const targetBars = requestedLength === "lyria-3-pro-preview" ? 12 : 8;
+      const parts: Array<Record<string, unknown>> = [];
+      if (referenceImage?.data && referenceImage?.mimeType) {
+        parts.push({
+          inlineData: {
+            data: String(referenceImage.data),
+            mimeType: String(referenceImage.mimeType),
+          },
+        });
+      }
+      parts.push({
+        text: [
+          `Compose an original, rich musical arrangement for this brief: "${trimmedPrompt}".`,
+          `Design a ${targetBars}-bar progression in 4/4 time with tasteful harmony, memorable lead melody, deep bassline, and fitting rhythm.`,
+          `Use valid MIDI note numbers (bass 33-52, chords 48-72, melody 60-84).`,
+          `Also write evocative short lyrics or instrumental liner notes describing the track.`,
+        ].join("\n"),
       });
 
-      const audioChunks: Buffer[] = [];
-      let lyrics = "";
-      let mimeType = "audio/mpeg";
-
-      for await (const chunk of stream) {
-        const parts = chunk.candidates?.[0]?.content?.parts;
-        if (!parts) continue;
-        for (const part of parts) {
-          if (part.inlineData?.data) {
-            if (audioChunks.length === 0 && part.inlineData.mimeType) {
-              mimeType = part.inlineData.mimeType;
-            }
-            audioChunks.push(Buffer.from(part.inlineData.data, "base64"));
-          }
-          if (part.text) {
-            lyrics += part.text;
-          }
+      let response;
+      let lastErr: unknown;
+      for (const candidate of ["gemini-3.1-flash-lite", "gemini-4-hydrogen"]) {
+        try {
+          response = await withRetry(() =>
+            ai.models.generateContent({
+              model: candidate,
+              contents: { parts },
+              config: {
+                responseMimeType: "application/json",
+                responseSchema: {
+                  type: Type.OBJECT,
+                  properties: {
+                    title: { type: Type.STRING },
+                    bpm: { type: Type.INTEGER },
+                    bars: { type: Type.INTEGER },
+                    timbre: {
+                      type: Type.STRING,
+                      description:
+                        "One of: warm_pad, electric_piano, cinematic_strings, ambient_bell, lofi_keys, synth_lead",
+                    },
+                    drumStyle: {
+                      type: Type.STRING,
+                      description:
+                        "One of: none, soft_lofi, electronic, cinematic_pulse",
+                    },
+                    chords: {
+                      type: Type.ARRAY,
+                      items: {
+                        type: Type.OBJECT,
+                        properties: {
+                          midiNotes: {
+                            type: Type.ARRAY,
+                            items: { type: Type.INTEGER },
+                          },
+                          beat: { type: Type.NUMBER },
+                          duration: { type: Type.NUMBER },
+                        },
+                        required: ["midiNotes", "beat", "duration"],
+                      },
+                    },
+                    melody: {
+                      type: Type.ARRAY,
+                      items: {
+                        type: Type.OBJECT,
+                        properties: {
+                          midi: { type: Type.INTEGER },
+                          beat: { type: Type.NUMBER },
+                          duration: { type: Type.NUMBER },
+                          velocity: { type: Type.NUMBER },
+                        },
+                        required: ["midi", "beat", "duration"],
+                      },
+                    },
+                    bass: {
+                      type: Type.ARRAY,
+                      items: {
+                        type: Type.OBJECT,
+                        properties: {
+                          midi: { type: Type.INTEGER },
+                          beat: { type: Type.NUMBER },
+                          duration: { type: Type.NUMBER },
+                          velocity: { type: Type.NUMBER },
+                        },
+                        required: ["midi", "beat", "duration"],
+                      },
+                    },
+                    lyrics: { type: Type.STRING },
+                  },
+                  required: [
+                    "title",
+                    "bpm",
+                    "bars",
+                    "timbre",
+                    "drumStyle",
+                    "chords",
+                    "melody",
+                    "bass",
+                    "lyrics",
+                  ],
+                },
+              },
+            })
+          );
+          break;
+        } catch (err) {
+          lastErr = err;
+          if (isFailoverError(err)) continue;
+          throw err;
         }
       }
 
-      if (audioChunks.length === 0) {
-        throw new Error("No music audio was returned by Lyria.");
+      if (!response) {
+        throw lastErr ?? new Error("Unable to compose track.");
       }
 
-      const audioBase64 = Buffer.concat(audioChunks).toString("base64");
+      const parsed = JSON.parse((response.text || "{}").trim()) as AiMusicScore;
+      parsed.bars = targetBars;
+      const audioBase64 = synthesizeScoreToWavBase64(parsed);
+
+      const notesHeader = `${parsed.title || "Original Composition"} · ${parsed.bpm || 96} BPM · ${(parsed.timbre || "warm_pad").replace(/_/g, " ")}`;
+      const lyrics = [notesHeader, parsed.lyrics || ""].filter(Boolean).join("\n\n");
 
       res.json({
         audioBase64,
-        mimeType,
+        mimeType: "audio/wav",
         lyrics,
-        model,
+        model: "metis-composer",
       });
     } catch (err) {
       const formatted = formatGeminiError(err);
@@ -1124,15 +1261,13 @@ function buildApiRouter(): express.Router {
     }
   });
 
-  // 6. Image Generation & Editing (generateContent + imageConfig)
+  // 6. Image Generation & AI Photo Editing (100% Free-Tier via Multimodal Vision + Bespoke SVG Art Engine)
   router.post("/image/generate", async (req, res) => {
     try {
       ensureApiKey();
       const {
         prompt = "",
-        model: requestedModel = "gemini-3.1-flash-lite-image",
-        aspectRatio = "1:1",
-        imageSize = "1K",
+        aspectRatio = "16:9",
         sourceImage,
       } = req.body ?? {};
 
@@ -1144,62 +1279,183 @@ function buildApiRouter(): express.Router {
         return;
       }
 
-      const model = ALLOWED_IMAGE_MODELS.has(requestedModel)
-        ? requestedModel
-        : "gemini-3.1-flash-lite-image";
+      const { width, height } = getAspectDimensions(String(aspectRatio || "16:9"));
 
-      const parts: Array<Record<string, unknown>> = [];
+      // AI Image Edit Mode: analyze real source image and produce AI-directed grade + transparent SVG art overlay
       if (sourceImage?.data && sourceImage?.mimeType) {
-        parts.push({
-          inlineData: {
-            data: String(sourceImage.data),
-            mimeType: String(sourceImage.mimeType),
+        let editResp;
+        let lastErr: unknown;
+        for (const candidate of ["gemini-3.1-flash-lite", "gemini-4-hydrogen"]) {
+          try {
+            editResp = await withRetry(() =>
+              ai.models.generateContent({
+                model: candidate,
+                contents: {
+                  parts: [
+                    {
+                      inlineData: {
+                        data: String(sourceImage.data),
+                        mimeType: String(sourceImage.mimeType),
+                      },
+                    },
+                    {
+                      text: [
+                        `You are Metis Vision Photo Editor. Inspect this source image and apply the user's edit instruction: "${trimmedPrompt}".`,
+                        `Return a precise color-grade recipe AND a transparent SVG artistic/lighting overlay (viewBox="0 0 ${width} ${height}", NO opaque background rect) that realizes atmospheric lighting, mist, sunbeams, snow, rain, glow, color casts, or illustrated accents directly over the image.`,
+                        `Keep filter ranges natural: brightness 65-145, contrast 70-155, saturate 0-185, sepia 0-80, grayscale 0-100, hueRotate -180 to 180, vignette 0-0.8, tintOpacity 0-0.45.`,
+                      ].join("\n"),
+                    },
+                  ],
+                },
+                config: {
+                  responseMimeType: "application/json",
+                  responseSchema: {
+                    type: Type.OBJECT,
+                    properties: {
+                      caption: { type: Type.STRING },
+                      filter: {
+                        type: Type.OBJECT,
+                        properties: {
+                          brightness: { type: Type.NUMBER },
+                          contrast: { type: Type.NUMBER },
+                          saturate: { type: Type.NUMBER },
+                          sepia: { type: Type.NUMBER },
+                          grayscale: { type: Type.NUMBER },
+                          hueRotate: { type: Type.NUMBER },
+                          vignette: { type: Type.NUMBER },
+                          tintColor: { type: Type.STRING },
+                          tintOpacity: { type: Type.NUMBER },
+                        },
+                        required: [
+                          "brightness",
+                          "contrast",
+                          "saturate",
+                          "sepia",
+                          "grayscale",
+                          "hueRotate",
+                          "vignette",
+                          "tintColor",
+                          "tintOpacity",
+                        ],
+                      },
+                      overlaySvg: {
+                        type: Type.STRING,
+                        description:
+                          "Valid transparent <svg> overlay with lighting/atmospheric/artistic layers (no opaque full background).",
+                      },
+                    },
+                    required: ["caption", "filter", "overlaySvg"],
+                  },
+                },
+              })
+            );
+            break;
+          } catch (err) {
+            lastErr = err;
+            if (isFailoverError(err)) continue;
+            throw err;
+          }
+        }
+
+        if (!editResp) {
+          throw lastErr ?? new Error("Unable to process image edit.");
+        }
+
+        const parsed = JSON.parse((editResp.text || "{}").trim()) as {
+          caption?: string;
+          filter?: Record<string, number | string>;
+          overlaySvg?: string;
+        };
+
+        const cleanOverlay = parsed.overlaySvg
+          ? sanitizeSvgMarkup(parsed.overlaySvg, width, height)
+          : "";
+
+        res.json({
+          editRecipe: {
+            filter: parsed.filter || {
+              brightness: 105,
+              contrast: 108,
+              saturate: 110,
+              sepia: 0,
+              grayscale: 0,
+              hueRotate: 0,
+              vignette: 0.2,
+              tintColor: "#E5A93B",
+              tintOpacity: 0.08,
+            },
+            overlaySvgBase64: cleanOverlay
+              ? Buffer.from(cleanOverlay, "utf8").toString("base64")
+              : "",
           },
+          caption: parsed.caption || "Applied AI-directed lighting, tone, and visual edits.",
+          model: "metis-vision",
         });
-      }
-      parts.push({ text: trimmedPrompt });
-
-      const imageConfig: Record<string, string> = {
-        aspectRatio: String(aspectRatio || "1:1"),
-      };
-      if (model === "gemini-nano-banana-2.1" && imageSize) {
-        imageConfig.imageSize = String(imageSize);
+        return;
       }
 
-      const response = await withRetry(() =>
-        ai.models.generateContent({
-          model,
-          contents: { parts },
-          config: {
-            imageConfig,
-          },
-        })
-      );
-
-      let imageBase64 = "";
-      let mimeType = "image/png";
-      let caption = "";
-
-      for (const part of response.candidates?.[0]?.content?.parts ?? []) {
-        if (part.inlineData?.data) {
-          imageBase64 = part.inlineData.data;
-          mimeType = part.inlineData.mimeType || "image/png";
-        } else if (part.text) {
-          caption = caption ? `${caption}\n${part.text}` : part.text;
+      // Text-to-Image Mode: generate rich, museum-grade multi-layered bespoke SVG artwork
+      let genResp;
+      let lastErr: unknown;
+      for (const candidate of ["gemini-3.1-flash-lite", "gemini-4-hydrogen"]) {
+        try {
+          genResp = await withRetry(() =>
+            ai.models.generateContent({
+              model: candidate,
+              contents: [
+                `You are Metis Vision, a master digital illustrator, architectural renderer, and editorial art director.`,
+                `Create a stunning, gallery-grade, highly detailed standalone SVG artwork for this prompt: "${trimmedPrompt}".`,
+                `Canvas dimensions: viewBox="0 0 ${width} ${height}" width="${width}" height="${height}".`,
+                `Visual quality requirements:`,
+                `- Rich <defs> with multi-stop linearGradient, radialGradient, and soft Gaussian blur glow filters.`,
+                `- Full-bleed atmospheric background, distinct midground, detailed focal hero subject with layered shading/highlights/reflections, and foreground depth cues.`,
+                `- Use clean curves (<path>, <ellipse>, <polygon>, <circle>, <rect>) and refined color harmony—no ugly crude stick figures or empty flat canvases.`,
+                `- Do NOT include any <script>, external image URLs, or text watermarks.`,
+              ].join("\n"),
+              config: {
+                responseMimeType: "application/json",
+                responseSchema: {
+                  type: Type.OBJECT,
+                  properties: {
+                    caption: {
+                      type: Type.STRING,
+                      description: "1-sentence artistic description of the rendered scene.",
+                    },
+                    svg: {
+                      type: Type.STRING,
+                      description: `Complete standalone <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${width} ${height}" width="${width}" height="${height}">...</svg> artwork.`,
+                    },
+                  },
+                  required: ["caption", "svg"],
+                },
+              },
+            })
+          );
+          break;
+        } catch (err) {
+          lastErr = err;
+          if (isFailoverError(err)) continue;
+          throw err;
         }
       }
 
-      if (!imageBase64) {
-        throw new Error(
-          caption || "No image output was returned for this prompt."
-        );
+      if (!genResp) {
+        throw lastErr ?? new Error("Unable to render image.");
       }
+
+      const parsed = JSON.parse((genResp.text || "{}").trim()) as {
+        caption?: string;
+        svg?: string;
+      };
+
+      const cleanSvg = sanitizeSvgMarkup(parsed.svg || "", width, height);
+      const imageBase64 = Buffer.from(cleanSvg, "utf8").toString("base64");
 
       res.json({
         imageBase64,
-        mimeType,
-        caption,
-        model,
+        mimeType: "image/svg+xml",
+        caption: parsed.caption || "",
+        model: "metis-vision",
       });
     } catch (err) {
       const formatted = formatGeminiError(err);
@@ -1210,64 +1466,7 @@ function buildApiRouter(): express.Router {
     }
   });
 
-  // Helper to extract video bytes from an Omni Flash interaction (inline base64 or URI download)
-  async function extractVideoBytes(interaction: {
-    output_video?: { data?: string; uri?: string; mime_type?: string } | null;
-    steps?: Array<{ type?: string; content?: Array<Record<string, unknown>> }>;
-  }): Promise<{ videoBase64: string; mimeType: string } | null> {
-    let videoBase64 = interaction.output_video?.data || "";
-    let videoUri = interaction.output_video?.uri || "";
-    let mimeType = interaction.output_video?.mime_type || "video/mp4";
-
-    if (!videoBase64 && !videoUri && Array.isArray(interaction.steps)) {
-      for (const step of interaction.steps) {
-        if (step.type === "model_output" && Array.isArray(step.content)) {
-          for (const item of step.content) {
-            const c = item as {
-              type?: string;
-              data?: string;
-              uri?: string;
-              mime_type?: string;
-            };
-            if (c.type === "video") {
-              if (c.data) {
-                videoBase64 = c.data;
-                mimeType = c.mime_type || "video/mp4";
-              } else if (c.uri) {
-                videoUri = c.uri;
-                mimeType = c.mime_type || "video/mp4";
-              }
-            }
-          }
-        }
-      }
-    }
-
-    if (!videoBase64 && videoUri) {
-      const downloadRes = await fetch(videoUri, {
-        headers: {
-          "x-goog-api-key": process.env.GEMINI_API_KEY || "",
-          "User-Agent": "aistudio-build",
-        },
-      });
-      if (!downloadRes.ok) {
-        throw new Error(
-          `Failed to download generated video (${downloadRes.status}).`
-        );
-      }
-      const arrayBuf = await downloadRes.arrayBuffer();
-      videoBase64 = Buffer.from(arrayBuf).toString("base64");
-      const contentType = downloadRes.headers.get("content-type");
-      if (contentType && contentType.startsWith("video/")) {
-        mimeType = contentType.split(";")[0];
-      }
-    }
-
-    if (!videoBase64) return null;
-    return { videoBase64, mimeType };
-  }
-
-  // 7. Video Generation, Image-to-Video, Video Editing & Video Extension (Omni Flash, background + poll)
+  // 7. Video Generation, Storyboard Animate, Edit & Extend (100% Free-Tier AI Film Director Blueprint)
   router.post(
     "/video/generate",
     upload.fields([
@@ -1285,14 +1484,17 @@ function buildApiRouter(): express.Router {
         ensureApiKey();
         const prompt = String(req.body?.prompt || "").trim();
         const mode = String(req.body?.mode || "text").trim();
-        const aspectRatio = String(req.body?.aspectRatio || "16:9");
+        const aspectRatio = String(req.body?.aspectRatio || "16:9") === "9:16"
+          ? "9:16"
+          : "16:9";
         const rawDurationSec = Number(
           String(req.body?.duration || "6s").replace(/[^0-9]/g, "")
         );
+        const totalDurationSec = Math.min(
+          15,
+          Math.max(3, Number.isFinite(rawDurationSec) ? rawDurationSec : 6)
+        );
         const resolution = String(req.body?.resolution || "720p");
-        const previousInteractionId = String(
-          req.body?.previousInteractionId || ""
-        ).trim();
 
         if (!prompt) {
           res.status(400).json({ error: "Enter a prompt for video generation." });
@@ -1305,119 +1507,196 @@ function buildApiRouter(): express.Router {
           tempPaths.push(f.path);
         }
 
-        const inputParts: Array<Record<string, unknown>> = [];
-
-        if (videoFiles.length > 0) {
-          const vFile = videoFiles[0];
-          const uploaded = await uploadAndWaitForFile(
-            vFile.path,
-            vFile.mimetype || "video/mp4",
-            v1betaAi
-          );
-          inputParts.push({
-            type: "video",
-            uri: uploaded.uri,
-          });
-        }
+        const { width, height } = getAspectDimensions(aspectRatio);
+        const refDataUrls: string[] = [];
+        const parts: Array<Record<string, unknown>> = [];
 
         for (const imgFile of refImages) {
           const buf = await fs.promises.readFile(imgFile.path);
-          inputParts.push({
-            type: "image",
-            mime_type: imgFile.mimetype || "image/png",
-            data: buf.toString("base64"),
+          const mime = imgFile.mimetype || "image/png";
+          const b64 = buf.toString("base64");
+          refDataUrls.push(`data:${mime};base64,${b64}`);
+          parts.push({
+            inlineData: {
+              mimeType: mime,
+              data: b64,
+            },
           });
         }
 
-        const input =
-          inputParts.length > 0
-            ? [...inputParts, { type: "text", text: prompt }]
-            : prompt;
+        const sceneCount = totalDurationSec <= 5 ? 2 : totalDurationSec <= 9 ? 3 : 4;
+        const perSceneSec = Number((totalDurationSec / sceneCount).toFixed(2));
 
-        const maxSec =
-          mode === "extend" || (mode === "animate" && refImages.length === 2)
-            ? 10
-            : 15;
-        const clampedSec = Math.min(
-          maxSec,
-          Math.max(3, Number.isFinite(rawDurationSec) ? rawDurationSec : 6)
-        );
-        const safeResolution = ["360p", "720p", "1080p", "4k"].includes(
-          resolution
-        )
-          ? resolution
-          : "720p";
+        parts.push({
+          text: [
+            `You are Metis Cinema Director. Direct a cohesive ${totalDurationSec}-second (${aspectRatio}) animated video sequence in "${mode}" mode for: "${prompt}".`,
+            `Break it into exactly ${sceneCount} chronological scenes (~${perSceneSec}s each) that flow seamlessly with cinema camera motion.`,
+            refDataUrls.length > 0
+              ? `The user uploaded ${refDataUrls.length} reference image(s) (indexed 0 to ${refDataUrls.length - 1}). Set referenceImageIndex (0..${refDataUrls.length - 1}) on scenes to animate those images with smooth camera moves, atmospheric particles, and color grading; leave svg empty when using a reference image.`
+              : `No reference images were uploaded. For EACH scene, craft a rich, atmospheric, full-bleed SVG frame (viewBox="0 0 ${width} ${height}", multi-stop gradients, lighting, detailed silhouettes/subjects, depth layers) that evolves visually across the sequence so the camera pan/zoom and particle overlay bring the scene alive. Set referenceImageIndex to -1.`,
+            `Use subtle realistic camera values: zoomStart/zoomEnd between 1.0 and 1.22, panXStart/panXEnd/panYStart/panYEnd between -0.07 and 0.07.`,
+          ].join("\n"),
+        });
 
-        let responseFormat: Record<string, string>;
-        if (mode === "edit") {
-          responseFormat = { type: "video" };
-        } else if (mode === "extend") {
-          responseFormat = {
-            type: "video",
-            duration: `${clampedSec}s`,
-          };
-        } else {
-          responseFormat = {
-            type: "video",
-            aspect_ratio: aspectRatio === "9:16" ? "9:16" : "16:9",
-            duration: `${clampedSec}s`,
-            resolution: safeResolution,
-          };
+        let dirResp;
+        let lastErr: unknown;
+        for (const candidate of ["gemini-3.1-flash-lite", "gemini-4-hydrogen"]) {
+          try {
+            dirResp = await withRetry(() =>
+              ai.models.generateContent({
+                model: candidate,
+                contents: { parts },
+                config: {
+                  responseMimeType: "application/json",
+                  responseSchema: {
+                    type: Type.OBJECT,
+                    properties: {
+                      title: { type: Type.STRING },
+                      colorGrade: {
+                        type: Type.STRING,
+                        description:
+                          "Valid CSS filter string like 'contrast(108%) saturate(112%) brightness(102%)'",
+                      },
+                      scenes: {
+                        type: Type.ARRAY,
+                        items: {
+                          type: Type.OBJECT,
+                          properties: {
+                            durationSec: { type: Type.NUMBER },
+                            caption: { type: Type.STRING },
+                            referenceImageIndex: { type: Type.INTEGER },
+                            svg: { type: Type.STRING },
+                            particleEffect: {
+                              type: Type.STRING,
+                              description:
+                                "One of: none, mist, embers, rain, snow, bokeh, stars",
+                            },
+                            lightingTint: {
+                              type: Type.STRING,
+                              description: "Hex color like #E5A93B or #38BDF8",
+                            },
+                            zoomStart: { type: Type.NUMBER },
+                            zoomEnd: { type: Type.NUMBER },
+                            panXStart: { type: Type.NUMBER },
+                            panXEnd: { type: Type.NUMBER },
+                            panYStart: { type: Type.NUMBER },
+                            panYEnd: { type: Type.NUMBER },
+                          },
+                          required: [
+                            "durationSec",
+                            "caption",
+                            "referenceImageIndex",
+                            "svg",
+                            "particleEffect",
+                            "lightingTint",
+                            "zoomStart",
+                            "zoomEnd",
+                            "panXStart",
+                            "panXEnd",
+                            "panYStart",
+                            "panYEnd",
+                          ],
+                        },
+                      },
+                    },
+                    required: ["title", "colorGrade", "scenes"],
+                  },
+                },
+              })
+            );
+            break;
+          } catch (err) {
+            lastErr = err;
+            if (isFailoverError(err)) continue;
+            throw err;
+          }
         }
 
-        const params: Record<string, unknown> = {
-          model: "gemini-omni-1.2-flash",
-          input,
-          background: true,
-          store: true,
-          stream: false,
-          response_format: responseFormat,
+        if (!dirResp) {
+          throw lastErr ?? new Error("Unable to direct video storyboard.");
+        }
+
+        const parsed = JSON.parse((dirResp.text || "{}").trim()) as {
+          title?: string;
+          colorGrade?: string;
+          scenes?: Array<{
+            durationSec?: number;
+            caption?: string;
+            referenceImageIndex?: number;
+            svg?: string;
+            particleEffect?: string;
+            lightingTint?: string;
+            zoomStart?: number;
+            zoomEnd?: number;
+            panXStart?: number;
+            panXEnd?: number;
+            panYStart?: number;
+            panYEnd?: number;
+          }>;
         };
 
-        if (previousInteractionId && videoFiles.length === 0) {
-          params.previous_interaction_id = previousInteractionId;
-        }
+        const rawScenes = Array.isArray(parsed.scenes) ? parsed.scenes : [];
+        const normalizedScenes = rawScenes.slice(0, 6).map((sc, idx) => {
+          const refIdx =
+            typeof sc.referenceImageIndex === "number" &&
+            sc.referenceImageIndex >= 0 &&
+            sc.referenceImageIndex < refDataUrls.length
+              ? sc.referenceImageIndex
+              : refDataUrls.length > 0
+                ? idx % refDataUrls.length
+                : -1;
 
-        const interaction = (await withRetry(() =>
-          v1betaAi.interactions.create(
-            params as Parameters<typeof v1betaAi.interactions.create>[0]
-          )
-        )) as {
-          id?: string;
-          status?: string;
-          error?: { message?: string } | string;
-          output_video?: { data?: string; uri?: string; mime_type?: string } | null;
-          steps?: Array<{ type?: string; content?: Array<Record<string, unknown>> }>;
-        };
+          const imageDataUrl =
+            refIdx >= 0
+              ? refDataUrls[refIdx]
+              : `data:image/svg+xml;base64,${Buffer.from(
+                  sanitizeSvgMarkup(sc.svg || "", width, height),
+                  "utf8"
+                ).toString("base64")}`;
 
-        if (interaction.status === "failed") {
-          const errMsg =
-            typeof interaction.error === "string"
-              ? interaction.error
-              : interaction.error?.message || "Video generation failed.";
-          throw new Error(errMsg);
-        }
+          return {
+            durationSec: Math.max(1.5, Math.min(6, Number(sc.durationSec) || perSceneSec)),
+            caption: String(sc.caption || "").slice(0, 120),
+            imageDataUrl,
+            particleEffect: [
+              "none",
+              "mist",
+              "embers",
+              "rain",
+              "snow",
+              "bokeh",
+              "stars",
+            ].includes(String(sc.particleEffect || "none"))
+              ? String(sc.particleEffect)
+              : "bokeh",
+            lightingTint: /^#[0-9a-fA-F]{6}$/.test(String(sc.lightingTint || ""))
+              ? String(sc.lightingTint)
+              : "#E5A93B",
+            zoomStart: Math.max(1.0, Math.min(1.25, Number(sc.zoomStart) || 1.02)),
+            zoomEnd: Math.max(1.0, Math.min(1.28, Number(sc.zoomEnd) || 1.14)),
+            panXStart: Math.max(-0.08, Math.min(0.08, Number(sc.panXStart) || -0.02)),
+            panXEnd: Math.max(-0.08, Math.min(0.08, Number(sc.panXEnd) || 0.02)),
+            panYStart: Math.max(-0.08, Math.min(0.08, Number(sc.panYStart) || 0)),
+            panYEnd: Math.max(-0.08, Math.min(0.08, Number(sc.panYEnd) || 0)),
+          };
+        });
 
-        const extracted = await extractVideoBytes(interaction);
-        if (extracted) {
-          res.json({
-            status: "completed",
-            videoBase64: extracted.videoBase64,
-            mimeType: extracted.mimeType,
-            interactionId: interaction.id,
-            model: "gemini-omni-1.2-flash",
-          });
-          return;
-        }
-
-        if (!interaction.id) {
-          throw new Error("Video task did not return a valid interaction ID.");
+        if (normalizedScenes.length === 0) {
+          throw new Error("Video director returned no scenes for this prompt.");
         }
 
         res.json({
-          status: interaction.status || "in_progress",
-          interactionId: interaction.id,
-          model: "gemini-omni-1.2-flash",
+          status: "completed",
+          blueprint: {
+            title: parsed.title || prompt.slice(0, 60),
+            aspectRatio,
+            resolution,
+            totalDurationSec,
+            colorGrade: parsed.colorGrade || "contrast(106%) saturate(108%)",
+            scenes: normalizedScenes,
+          },
+          interactionId: crypto.randomUUID(),
+          model: "metis-cinema",
         });
       } catch (err) {
         const formatted = formatGeminiError(err);
@@ -1430,77 +1709,6 @@ function buildApiRouter(): express.Router {
       }
     }
   );
-
-  // 7b. Poll Background Video Generation Status
-  router.get("/video/status/:interactionId", async (req, res) => {
-    try {
-      ensureApiKey();
-      const interactionId = String(req.params.interactionId || "").trim();
-      if (!interactionId) {
-        res.status(400).json({ error: "Missing interaction ID." });
-        return;
-      }
-
-      const interaction = (await withRetry(() =>
-        v1betaAi.interactions.get(interactionId)
-      )) as {
-        id?: string;
-        status?: string;
-        error?: { message?: string } | string;
-        output_video?: { data?: string; uri?: string; mime_type?: string } | null;
-        steps?: Array<{ type?: string; content?: Array<Record<string, unknown>> }>;
-      };
-
-      const status = String(interaction.status || "in_progress").toLowerCase();
-
-      if (status === "failed" || status === "cancelled") {
-        const rawErr =
-          typeof interaction.error === "string"
-            ? interaction.error
-            : interaction.error?.message ||
-              (interaction.error ? JSON.stringify(interaction.error) : "") ||
-              "Video generation requires a billing-enabled API key or could not be completed for this prompt.";
-        const formatted = formatGeminiError(new Error(rawErr));
-        res.status(formatted.status).json({
-          status,
-          error: formatted.message,
-          needsPaidKey: formatted.needsPaidKey,
-        });
-        return;
-      }
-
-      if (status === "completed") {
-        const extracted = await extractVideoBytes(interaction);
-        if (!extracted) {
-          res.status(500).json({
-            status: "failed",
-            error: "Video finished rendering without playable media output.",
-          });
-          return;
-        }
-        res.json({
-          status: "completed",
-          videoBase64: extracted.videoBase64,
-          mimeType: extracted.mimeType,
-          interactionId: interaction.id || interactionId,
-          model: "gemini-omni-1.2-flash",
-        });
-        return;
-      }
-
-      res.json({
-        status,
-        interactionId: interaction.id || interactionId,
-        model: "gemini-omni-1.2-flash",
-      });
-    } catch (err) {
-      const formatted = formatGeminiError(err);
-      res.status(formatted.status).json({
-        error: formatted.message,
-        needsPaidKey: formatted.needsPaidKey,
-      });
-    }
-  });
 
   // 8. Autonomous Self-Learning Agent Run (SSE Multi-Step Tool Loop + Hybrid Search + Post-Run Reflection)
   router.post("/agent/run", async (req, res) => {
@@ -1517,8 +1725,8 @@ function buildApiRouter(): express.Router {
       const {
         goal = "",
         memories = [],
-        model: requestedModel = "gemini-4-hydrogen",
-        useSearch = true,
+        model: requestedModel = "gemini-3.1-flash-lite",
+        useSearch = false,
         autoLearn = true,
       } = req.body ?? {};
 
@@ -1529,9 +1737,7 @@ function buildApiRouter(): express.Router {
         return;
       }
 
-      const primaryModel = ALLOWED_TEXT_MODELS.has(requestedModel)
-        ? requestedModel
-        : "gemini-4-hydrogen";
+      const primaryModel = resolveFreeTextModel(requestedModel);
 
       const memoryPool: Array<{
         id: string;
@@ -1552,15 +1758,13 @@ function buildApiRouter(): express.Router {
 
       const systemInstruction = `${AGENT_SYSTEM_PROMPT}${formatMemoryBlock(memoryPool)}`;
 
-      const tools: Array<Record<string, unknown>> = [];
-      if (useSearch) {
-        tools.push({ googleSearch: {} });
-      }
-      tools.push({ functionDeclarations: AGENT_TOOL_DECLARATIONS });
-
-      const toolConfig = useSearch
-        ? { includeServerSideToolInvocations: true }
-        : undefined;
+      let searchActive = Boolean(useSearch);
+      const buildAgentTools = (enableSearch: boolean) => {
+        const t: Array<Record<string, unknown>> = [];
+        if (enableSearch) t.push({ googleSearch: {} });
+        t.push({ functionDeclarations: AGENT_TOOL_DECLARATIONS });
+        return t;
+      };
 
       const conversation: Array<Record<string, unknown>> = [
         {
@@ -1576,33 +1780,46 @@ function buildApiRouter(): express.Router {
       const maxTurns = 6;
 
       for (let turn = 0; turn < maxTurns; turn += 1) {
-        const candidatesToTry =
-          activeModel === "gemini-3.1-flash-lite"
-            ? [activeModel]
-            : [activeModel, "gemini-3.1-flash-lite"];
+        const candidatesToTry = buildTextCandidateList(activeModel);
+        const turnAttempts: Array<{ candidate: string; enableSearch: boolean }> =
+          candidatesToTry.map((candidate) => ({
+            candidate,
+            enableSearch: searchActive,
+          }));
+        if (searchActive) {
+          turnAttempts.push({
+            candidate: "gemini-3.1-flash-lite",
+            enableSearch: false,
+          });
+        }
 
         let response;
         let lastTurnErr: unknown;
-        for (const candidate of candidatesToTry) {
+        for (const attempt of turnAttempts) {
           try {
             response = await withRetry(() =>
               ai.models.generateContent({
-                model: candidate,
+                model: attempt.candidate,
                 contents: conversation as Parameters<
                   typeof ai.models.generateContent
                 >[0]["contents"],
                 config: {
                   systemInstruction,
-                  tools,
-                  ...(toolConfig ? { toolConfig } : {}),
+                  tools: buildAgentTools(attempt.enableSearch),
+                  ...(attempt.enableSearch
+                    ? { toolConfig: { includeServerSideToolInvocations: true } }
+                    : {}),
                 },
               })
             );
-            activeModel = candidate;
+            activeModel = attempt.candidate;
+            if (searchActive && !attempt.enableSearch) {
+              searchActive = false;
+            }
             break;
           } catch (err) {
             lastTurnErr = err;
-            if (isTransientError(err)) continue;
+            if (isFailoverError(err)) continue;
             throw err;
           }
         }
@@ -1976,7 +2193,7 @@ function buildApiRouter(): express.Router {
             .join("\n")
         : "";
 
-      const candidates = ["gemini-4-hydrogen", "gemini-3.1-flash-lite"];
+      const candidates = ["gemini-3.1-flash-lite", "gemini-4-hydrogen"];
       let response;
       let lastErr: unknown;
 
@@ -2028,7 +2245,7 @@ function buildApiRouter(): express.Router {
           break;
         } catch (err) {
           lastErr = err;
-          if (isTransientError(err)) continue;
+          if (isFailoverError(err)) continue;
           throw err;
         }
       }
