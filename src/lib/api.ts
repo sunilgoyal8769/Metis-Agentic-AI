@@ -16,6 +16,51 @@ export interface ApiErrorInfo {
   needsPaidKey?: boolean;
 }
 
+async function parseJsonResponse<T>(
+  res: Response,
+  fallbackMessage: string
+): Promise<T> {
+  const rawText = await res.text().catch(() => "");
+  let data: Record<string, unknown> | null = null;
+  if (rawText) {
+    try {
+      data = JSON.parse(rawText) as Record<string, unknown>;
+    } catch {
+      data = null;
+    }
+  }
+
+  if (!res.ok) {
+    let message =
+      (data && typeof data.error === "string" && data.error) ||
+      (data && typeof data.message === "string" && data.message) ||
+      "";
+    if (!message) {
+      if (res.status === 404) {
+        message =
+          "API endpoint not found on this deployment. Redeploy the latest build with the /api serverless function configured.";
+      } else if (res.status === 413) {
+        message =
+          "Uploaded file is too large for the serverless request limit (4.5 MB). Try a smaller image, audio clip, or shorter file.";
+      } else if (res.status === 504) {
+        message =
+          "The request timed out on the server. Try again or use a shorter prompt.";
+      } else {
+        const plain = rawText.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim();
+        message = plain ? plain.slice(0, 240) : fallbackMessage;
+      }
+    }
+    throw Object.assign(new Error(message), {
+      needsPaidKey: Boolean(data?.needsPaidKey),
+    });
+  }
+
+  if (!data) {
+    throw new Error(fallbackMessage);
+  }
+  return data as T;
+}
+
 export async function fileToBase64(file: File): Promise<string> {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
@@ -96,8 +141,15 @@ export async function streamMetisChat(
   });
 
   if (!response.ok || !response.body) {
-    const fallback = await response.text().catch(() => "Stream request failed.");
-    callbacks.onError({ message: fallback });
+    const raw = await response.text().catch(() => "");
+    let message = raw.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim();
+    if (response.status === 404) {
+      message =
+        "API endpoint not found on this deployment. Redeploy with the latest vercel.json and /api function.";
+    } else if (!message) {
+      message = "Stream request failed.";
+    }
+    callbacks.onError({ message: message.slice(0, 260) });
     return;
   }
 
@@ -161,13 +213,10 @@ export async function generateSpeech(payload: {
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(payload),
   });
-  const data = await res.json();
-  if (!res.ok) {
-    throw Object.assign(new Error(data.error || "Speech synthesis failed."), {
-      needsPaidKey: Boolean(data.needsPaidKey),
-    });
-  }
-  return data;
+  return parseJsonResponse<{ audioBase64: string; mimeType: string; model: string }>(
+    res,
+    "Speech synthesis failed."
+  );
 }
 
 export async function transcribeAudio(payload: {
@@ -191,13 +240,10 @@ export async function transcribeAudio(payload: {
     method: "POST",
     body: form,
   });
-  const data = await res.json();
-  if (!res.ok) {
-    throw Object.assign(new Error(data.error || "Transcription failed."), {
-      needsPaidKey: Boolean(data.needsPaidKey),
-    });
-  }
-  return data;
+  return parseJsonResponse<{ transcript: string; model: string }>(
+    res,
+    "Transcription failed."
+  );
 }
 
 export async function generateMusic(payload: {
@@ -215,13 +261,12 @@ export async function generateMusic(payload: {
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(payload),
   });
-  const data = await res.json();
-  if (!res.ok) {
-    throw Object.assign(new Error(data.error || "Music generation failed."), {
-      needsPaidKey: Boolean(data.needsPaidKey),
-    });
-  }
-  return data;
+  return parseJsonResponse<{
+    audioBase64: string;
+    mimeType: string;
+    lyrics: string;
+    model: string;
+  }>(res, "Music generation failed.");
 }
 
 export async function generateOrEditImage(payload: {
@@ -244,13 +289,14 @@ export async function generateOrEditImage(payload: {
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(payload),
   });
-  const data = await res.json();
-  if (!res.ok) {
-    throw Object.assign(new Error(data.error || "Image generation failed."), {
-      needsPaidKey: Boolean(data.needsPaidKey),
-    });
-  }
-  return data;
+  return parseJsonResponse<{
+    imageBase64?: string;
+    mimeType?: string;
+    editRecipe?: AiImageEditRecipe;
+    caption: string;
+    interactionId?: string;
+    model: string;
+  }>(res, "Image generation failed.");
 }
 
 export async function generateOrEditVideo(payload: {
@@ -296,12 +342,13 @@ export async function generateOrEditVideo(payload: {
     body: form,
     signal: payload.signal,
   });
-  const data = await res.json();
-  if (!res.ok) {
-    throw Object.assign(new Error(data.error || "Video generation failed."), {
-      needsPaidKey: Boolean(data.needsPaidKey),
-    });
-  }
+  const data = await parseJsonResponse<{
+    videoBase64?: string;
+    mimeType?: string;
+    blueprint?: VideoBlueprint;
+    interactionId?: string;
+    model?: string;
+  }>(res, "Video generation failed.");
 
   if (data.blueprint) {
     return {
@@ -342,13 +389,12 @@ export async function analyzeMedia(payload: {
     method: "POST",
     body: form,
   });
-  const data = await res.json();
-  if (!res.ok) {
-    throw Object.assign(new Error(data.error || "Analysis failed."), {
-      needsPaidKey: Boolean(data.needsPaidKey),
-    });
-  }
-  return data;
+  return parseJsonResponse<{
+    analysis: string;
+    model: string;
+    fileName: string;
+    mimeType: string;
+  }>(res, "Analysis failed.");
 }
 
 export async function runMetisAgent(
@@ -387,8 +433,15 @@ export async function runMetisAgent(
   });
 
   if (!response.ok || !response.body) {
-    const fallback = await response.text().catch(() => "Agent request failed.");
-    callbacks.onError({ message: fallback });
+    const raw = await response.text().catch(() => "");
+    let message = raw.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim();
+    if (response.status === 404) {
+      message =
+        "API endpoint not found on this deployment. Redeploy with the latest vercel.json and /api function.";
+    } else if (!message) {
+      message = "Agent request failed.";
+    }
+    callbacks.onError({ message: message.slice(0, 260) });
     return;
   }
 
@@ -461,9 +514,8 @@ export async function teachMetisFeedback(payload: {
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(payload),
   });
-  const data = await res.json();
-  if (!res.ok) {
-    throw new Error(data.error || "Unable to save teaching feedback.");
-  }
-  return data;
+  return parseJsonResponse<{
+    acknowledgment: string;
+    memories: Array<{ category: MemoryCategory; content: string }>;
+  }>(res, "Unable to save teaching feedback.");
 }
