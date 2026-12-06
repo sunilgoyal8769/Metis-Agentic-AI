@@ -233,23 +233,41 @@ export async function extractTextFromUploadedFile(
     if (combined.length < 120 && buffer.length > 2048) {
       if (aiClient && buffer.length <= 12 * 1024 * 1024) {
         try {
-          const ocrResp = await aiClient.models.generateContent({
-            model: "gemini-4-hydrogen",
-            contents: {
-              parts: [
-                {
-                  inlineData: {
-                    mimeType: "application/pdf",
-                    data: buffer.toString("base64"),
-                  },
+          const ocrModels = [
+            "gemini-4-hydrogen",
+            "gemini-3.1-flash-lite",
+            "gemini-2.5-flash",
+            "gemini-2.5-flash-lite",
+          ];
+          let ocrText = "";
+          let lastOcrErr: unknown = null;
+          for (const ocrModel of ocrModels) {
+            try {
+              const ocrResp = await aiClient.models.generateContent({
+                model: ocrModel,
+                contents: {
+                  parts: [
+                    {
+                      inlineData: {
+                        mimeType: "application/pdf",
+                        data: buffer.toString("base64"),
+                      },
+                    },
+                    {
+                      text: "Transcribe ALL readable text from this document verbatim, preserving headings, dates, bullet points, contact info, and section structure. If any region is illegible or cut off, explicitly note [Unreadable section] instead of guessing.",
+                    },
+                  ],
                 },
-                {
-                  text: "Transcribe ALL readable text from this document verbatim, preserving headings, dates, bullet points, contact info, and section structure. If any region is illegible or cut off, explicitly note [Unreadable section] instead of guessing.",
-                },
-              ],
-            },
-          });
-          const ocrText = (ocrResp.text || "").trim();
+              });
+              ocrText = (ocrResp.text || "").trim();
+              if (ocrText) break;
+            } catch (err) {
+              lastOcrErr = err;
+            }
+          }
+          if (!ocrText && lastOcrErr) {
+            throw lastOcrErr;
+          }
           if (ocrText.length > combined.length) {
             combined = ocrText;
             usedOcr = true;

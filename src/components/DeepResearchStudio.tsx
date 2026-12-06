@@ -160,9 +160,32 @@ export function DeepResearchStudio() {
         includeCharts,
         toolScope,
         previousInteractionId: opts.prevId,
+        previousOutput: opts.prevId ? report || undefined : undefined,
       });
       setInteractionId(started.interactionId);
-      beginPolling(started.interactionId, nextPhase);
+      if (
+        started.status === "completed" ||
+        started.status === "failed" ||
+        typeof started.fullOutput === "string"
+      ) {
+        const done = applyPollResult(
+          {
+            id: started.interactionId,
+            status: started.status,
+            fullOutput: started.fullOutput || "",
+            images: started.images || [],
+            steps: started.steps || [],
+            sources: started.sources || [],
+            error: started.error,
+          },
+          nextPhase
+        );
+        if (!done) {
+          beginPolling(started.interactionId, nextPhase);
+        }
+      } else {
+        beginPolling(started.interactionId, nextPhase);
+      }
     } catch (err) {
       setError(
         err instanceof Error ? err.message : "Failed to launch Deep Research."
@@ -209,6 +232,7 @@ export function DeepResearchStudio() {
       const data = await followUpDeepResearch({
         prompt: q,
         previousInteractionId: interactionId,
+        previousOutput: report || undefined,
       });
       setInteractionId(data.interactionId);
       setFollowUps((prev) => [...prev, { question: q, answer: data.answer }]);

@@ -85,7 +85,32 @@ function getMusicTtsClient(): GoogleGenAI {
   return cachedTtsAi!;
 }
 
-const MUSIC_TEXT_MODELS = ["gemini-3.1-flash-lite", "gemini-4-hydrogen"];
+const MUSIC_TEXT_MODELS = [
+  "gemini-3.1-flash-lite",
+  "gemini-4-hydrogen",
+  "gemini-2.5-flash",
+  "gemini-2.5-flash-lite",
+];
+
+function wrapPcmToWavBuffer(pcmBuffer: Buffer, sampleRate = 24000, numChannels = 1, bitsPerSample = 16): Buffer {
+  const header = Buffer.alloc(44);
+  const byteRate = sampleRate * numChannels * (bitsPerSample / 8);
+  const blockAlign = numChannels * (bitsPerSample / 8);
+  header.write("RIFF", 0);
+  header.writeUInt32LE(36 + pcmBuffer.length, 4);
+  header.write("WAVE", 8);
+  header.write("fmt ", 12);
+  header.writeUInt32LE(16, 16);
+  header.writeUInt16LE(1, 20);
+  header.writeUInt16LE(numChannels, 22);
+  header.writeUInt32LE(sampleRate, 24);
+  header.writeUInt32LE(byteRate, 28);
+  header.writeUInt16LE(blockAlign, 32);
+  header.writeUInt16LE(bitsPerSample, 34);
+  header.write("data", 36);
+  header.writeUInt32LE(pcmBuffer.length, 40);
+  return Buffer.concat([header, pcmBuffer]);
+}
 
 function parseSafeJson<T>(raw: string): T {
   const cleaned = raw
@@ -987,34 +1012,87 @@ export function buildMusicRouter(): express.Router {
         .slice(0, 1400);
 
       const ttsClient = getMusicTtsClient();
-      const ttsResp = await ttsClient.models.generateContent({
-        model: "gemini-3.8-flash-lite-tts",
-        contents: [
-          {
-            role: "user",
-            parts: [
-              {
-                text: cleanLyrics,
-                speechMetadata: {
-                  style: `${vocalGender} vocalist performing in ${language}, ${singingStyle} cadence, ${emotion} delivery, melodic rhythmic phrasing with clear breath support`,
+      const vocalStylePrompt = `${vocalGender} vocalist performing in ${language}, ${singingStyle} cadence, ${emotion} delivery, melodic rhythmic phrasing with clear breath support`;
+      let vocalWavBuffer: Buffer | null = null;
+      let lastVocalErr: unknown = null;
+
+      try {
+        const ttsResp = await ttsClient.models.generateContent({
+          model: "gemini-3.8-flash-lite-tts",
+          contents: [
+            {
+              role: "user",
+              parts: [
+                {
+                  text: cleanLyrics,
+                  speechMetadata: { style: vocalStylePrompt },
                 },
+              ],
+            },
+          ],
+          config: {
+            responseModalities: ["AUDIO"],
+            speechConfig: {
+              voiceConfig: {
+                prebuiltVoiceConfig: { voiceName },
               },
-            ],
-          },
-        ],
-        config: {
-          responseModalities: ["AUDIO"],
-          speechConfig: {
-            voiceConfig: {
-              prebuiltVoiceConfig: { voiceName },
             },
           },
-        },
-      });
+        });
+        const inline = ttsResp.candidates?.[0]?.content?.parts?.[0]?.inlineData;
+        if (inline?.data) {
+          const rawBuf = Buffer.from(inline.data, "base64");
+          const mime = String(inline.mimeType || "").toLowerCase();
+          vocalWavBuffer =
+            mime.includes("pcm") || mime.includes("l16") || rawBuf.subarray(0, 4).toString("ascii") !== "RIFF"
+              ? wrapPcmToWavBuffer(rawBuf, 24000)
+              : rawBuf;
+        }
+      } catch (primaryErr) {
+        lastVocalErr = primaryErr;
+      }
 
-      const base64Audio = ttsResp.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data;
-      if (!base64Audio) {
-        throw new Error("Vocal synthesis returned no audio data.");
+      if (!vocalWavBuffer) {
+        try {
+          const fallbackResp = await ttsClient.models.generateContent({
+            model: "gemini-2.5-flash-preview-tts",
+            contents: [
+              {
+                role: "user",
+                parts: [
+                  {
+                    text: `Perform expressively as a ${vocalStylePrompt}:\n${cleanLyrics}`,
+                  },
+                ],
+              },
+            ],
+            config: {
+              responseModalities: ["AUDIO"],
+              speechConfig: {
+                voiceConfig: {
+                  prebuiltVoiceConfig: { voiceName },
+                },
+              },
+            },
+          });
+          const inline = fallbackResp.candidates?.[0]?.content?.parts?.[0]?.inlineData;
+          if (inline?.data) {
+            const rawBuf = Buffer.from(inline.data, "base64");
+            const mime = String(inline.mimeType || "").toLowerCase();
+            vocalWavBuffer =
+              mime.includes("pcm") || mime.includes("l16") || rawBuf.subarray(0, 4).toString("ascii") !== "RIFF"
+                ? wrapPcmToWavBuffer(rawBuf, 24000)
+                : rawBuf;
+          }
+        } catch (fallbackErr) {
+          lastVocalErr = fallbackErr;
+        }
+      }
+
+      if (!vocalWavBuffer) {
+        throw lastVocalErr instanceof Error
+          ? lastVocalErr
+          : new Error("Vocal synthesis returned no audio data.");
       }
 
       let backingPath: string | undefined;
@@ -1027,7 +1105,7 @@ export function buildMusicRouter(): express.Router {
       }
 
       const processed = await processVocalTrack({
-        vocalWavBuffer: Buffer.from(base64Audio, "base64"),
+        vocalWavBuffer,
         pitchSemitones,
         reverb,
         addHarmony,

@@ -668,8 +668,52 @@ function isQuotaOrRateError(err: unknown): boolean {
   );
 }
 
+function isModelUnavailableError(err: unknown): boolean {
+  const raw = err instanceof Error ? err.message : String(err);
+  return (
+    /\b404\b/.test(raw) ||
+    raw.includes("NOT_FOUND") ||
+    raw.includes("is not found") ||
+    raw.includes("not supported for generateContent") ||
+    raw.includes("does not support")
+  );
+}
+
 function isFailoverError(err: unknown): boolean {
-  return isTransientError(err) || isQuotaOrRateError(err);
+  return (
+    isTransientError(err) ||
+    isQuotaOrRateError(err) ||
+    isModelUnavailableError(err)
+  );
+}
+
+function ensureWavBase64(base64Data: string, mimeType?: string): string {
+  if (!base64Data) return "";
+  const rawBuf = Buffer.from(base64Data, "base64");
+  const lowerMime = String(mimeType || "").toLowerCase();
+  const hasRiffHeader =
+    rawBuf.length >= 4 && rawBuf.subarray(0, 4).toString("ascii") === "RIFF";
+  if (hasRiffHeader && !lowerMime.includes("pcm") && !lowerMime.includes("l16")) {
+    return base64Data;
+  }
+  const sampleRate = 24000;
+  const numChannels = 1;
+  const bitsPerSample = 16;
+  const header = Buffer.alloc(44);
+  header.write("RIFF", 0);
+  header.writeUInt32LE(36 + rawBuf.length, 4);
+  header.write("WAVE", 8);
+  header.write("fmt ", 12);
+  header.writeUInt32LE(16, 16);
+  header.writeUInt16LE(1, 20);
+  header.writeUInt16LE(numChannels, 22);
+  header.writeUInt32LE(sampleRate, 24);
+  header.writeUInt32LE(sampleRate * numChannels * (bitsPerSample / 8), 28);
+  header.writeUInt16LE(numChannels * (bitsPerSample / 8), 32);
+  header.writeUInt16LE(bitsPerSample, 34);
+  header.write("data", 36);
+  header.writeUInt32LE(rawBuf.length, 40);
+  return Buffer.concat([header, rawBuf]).toString("base64");
 }
 
 async function withRetry<T>(
@@ -767,6 +811,9 @@ function resolveThinkingLevel(
   level?: string
 ): ThinkingLevel | undefined {
   if (!level || level === "auto") return undefined;
+  if (!model.startsWith("gemini-3") && !model.startsWith("gemini-4")) {
+    return undefined;
+  }
   const normalized = level.toUpperCase();
 
   if (model === "gemini-3.1-flash-lite") {
@@ -816,8 +863,18 @@ function resolveFreeTextModel(requested?: string): string {
 function buildTextCandidateList(primary: string): string[] {
   const resolved = resolveFreeTextModel(primary);
   return resolved === "gemini-3.1-flash-lite"
-    ? ["gemini-3.1-flash-lite", "gemini-4-hydrogen"]
-    : ["gemini-4-hydrogen", "gemini-3.1-flash-lite"];
+    ? [
+        "gemini-3.1-flash-lite",
+        "gemini-4-hydrogen",
+        "gemini-2.5-flash",
+        "gemini-2.5-flash-lite",
+      ]
+    : [
+        "gemini-4-hydrogen",
+        "gemini-3.1-flash-lite",
+        "gemini-2.5-flash",
+        "gemini-2.5-flash-lite",
+      ];
 }
 
 const ALLOWED_VOICES = new Set(["Kore", "Puck", "Charon", "Fenrir", "Zephyr"]);
@@ -1406,11 +1463,18 @@ export function buildApiRouter(): express.Router {
         });
       }
       if (useSearch || useUrlContext) {
-        attempts.push({
-          candidate: "gemini-3.1-flash-lite",
-          allowSearch: false,
-          allowUrl: false,
-        });
+        attempts.push(
+          {
+            candidate: "gemini-3.1-flash-lite",
+            allowSearch: false,
+            allowUrl: false,
+          },
+          {
+            candidate: "gemini-2.5-flash",
+            allowSearch: false,
+            allowUrl: false,
+          }
+        );
       }
 
       const sourcesMap = new Map<string, { title: string; uri: string }>();
@@ -1737,36 +1801,74 @@ export function buildApiRouter(): express.Router {
           };
         });
 
-        const response = await v1betaAi.models.generateContent({
-          model: "gemini-3.8-flash-tts",
-          contents: [{ role: "user", parts }],
-          config: {
-            responseModalities: ["AUDIO"],
-            speechConfig: {
-              multiSpeakerVoiceConfig: {
-                speakerVoiceConfigs: [
-                  {
-                    speaker: s1,
-                    voiceConfig: { prebuiltVoiceConfig: { voiceName: v1 } },
-                  },
-                  {
-                    speaker: s2,
-                    voiceConfig: { prebuiltVoiceConfig: { voiceName: v2 } },
-                  },
-                ],
+        const dialogueSpeechConfig = {
+          multiSpeakerVoiceConfig: {
+            speakerVoiceConfigs: [
+              {
+                speaker: s1,
+                voiceConfig: { prebuiltVoiceConfig: { voiceName: v1 } },
               },
-            },
+              {
+                speaker: s2,
+                voiceConfig: { prebuiltVoiceConfig: { voiceName: v2 } },
+              },
+            ],
           },
-        });
+        };
 
-        const base64Audio =
-          response.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data;
-        if (!base64Audio) {
-          throw new Error("No audio data returned by speech synthesis.");
+        let wavBase64 = "";
+        let lastTtsErr: unknown = null;
+        try {
+          const response = await v1betaAi.models.generateContent({
+            model: "gemini-3.8-flash-tts",
+            contents: [{ role: "user", parts }],
+            config: {
+              responseModalities: ["AUDIO"],
+              speechConfig: dialogueSpeechConfig,
+            },
+          });
+          const inline = response.candidates?.[0]?.content?.parts?.[0]?.inlineData;
+          if (inline?.data) {
+            wavBase64 = ensureWavBase64(inline.data, inline.mimeType);
+          }
+        } catch (err) {
+          lastTtsErr = err;
+        }
+
+        if (!wavBase64) {
+          try {
+            const plainScript = lines
+              .map((line) => {
+                const isSecond = line.speaker === s2 || line.speaker === "speaker2";
+                const speakerLabel = isSecond ? s2 : s1;
+                return `${speakerLabel}: ${line.text.trim()}`;
+              })
+              .join("\n");
+            const fallbackResp = await v1betaAi.models.generateContent({
+              model: "gemini-2.5-flash-preview-tts",
+              contents: [{ role: "user", parts: [{ text: `TTS the following conversation between ${s1} and ${s2}:\n${plainScript}` }] }],
+              config: {
+                responseModalities: ["AUDIO"],
+                speechConfig: dialogueSpeechConfig,
+              },
+            });
+            const inline = fallbackResp.candidates?.[0]?.content?.parts?.[0]?.inlineData;
+            if (inline?.data) {
+              wavBase64 = ensureWavBase64(inline.data, inline.mimeType);
+            }
+          } catch (err) {
+            lastTtsErr = err;
+          }
+        }
+
+        if (!wavBase64) {
+          throw lastTtsErr instanceof Error
+            ? lastTtsErr
+            : new Error("No audio data returned by speech synthesis.");
         }
 
         res.json({
-          audioBase64: base64Audio,
+          audioBase64: wavBase64,
           mimeType: "audio/wav",
           model: "metis-voice-studio",
         });
@@ -1780,37 +1882,74 @@ export function buildApiRouter(): express.Router {
       }
 
       const safeVoice = ALLOWED_VOICES.has(voiceName) ? voiceName : "Kore";
-      const model =
+      const primaryModel =
         mode === "voice_design"
           ? "gemini-3.8-flash-tts"
           : "gemini-3.8-flash-lite-tts";
 
       const part: Record<string, unknown> = { text: trimmedText };
-      if (style && String(style).trim()) {
-        part.speechMetadata = { style: String(style).trim() };
+      const cleanStyle = style && String(style).trim() ? String(style).trim() : "";
+      if (cleanStyle) {
+        part.speechMetadata = { style: cleanStyle };
       }
 
-      const response = await v1betaAi.models.generateContent({
-        model,
-        contents: [{ role: "user", parts: [part] }],
-        config: {
-          responseModalities: ["AUDIO"],
-          speechConfig: {
-            voiceConfig: {
-              prebuiltVoiceConfig: { voiceName: safeVoice },
+      let wavBase64 = "";
+      let lastTtsErr: unknown = null;
+      try {
+        const response = await v1betaAi.models.generateContent({
+          model: primaryModel,
+          contents: [{ role: "user", parts: [part] }],
+          config: {
+            responseModalities: ["AUDIO"],
+            speechConfig: {
+              voiceConfig: {
+                prebuiltVoiceConfig: { voiceName: safeVoice },
+              },
             },
           },
-        },
-      });
+        });
+        const inline = response.candidates?.[0]?.content?.parts?.[0]?.inlineData;
+        if (inline?.data) {
+          wavBase64 = ensureWavBase64(inline.data, inline.mimeType);
+        }
+      } catch (err) {
+        lastTtsErr = err;
+      }
 
-      const base64Audio =
-        response.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data;
-      if (!base64Audio) {
-        throw new Error("No audio data returned by speech synthesis.");
+      if (!wavBase64) {
+        try {
+          const fallbackPrompt = cleanStyle
+            ? `Speak in a ${cleanStyle} tone: ${trimmedText}`
+            : trimmedText;
+          const fallbackResp = await v1betaAi.models.generateContent({
+            model: "gemini-2.5-flash-preview-tts",
+            contents: [{ role: "user", parts: [{ text: fallbackPrompt }] }],
+            config: {
+              responseModalities: ["AUDIO"],
+              speechConfig: {
+                voiceConfig: {
+                  prebuiltVoiceConfig: { voiceName: safeVoice },
+                },
+              },
+            },
+          });
+          const inline = fallbackResp.candidates?.[0]?.content?.parts?.[0]?.inlineData;
+          if (inline?.data) {
+            wavBase64 = ensureWavBase64(inline.data, inline.mimeType);
+          }
+        } catch (err) {
+          lastTtsErr = err;
+        }
+      }
+
+      if (!wavBase64) {
+        throw lastTtsErr instanceof Error
+          ? lastTtsErr
+          : new Error("No audio data returned by speech synthesis.");
       }
 
       res.json({
-        audioBase64: base64Audio,
+        audioBase64: wavBase64,
         mimeType: "audio/wav",
         model: "metis-voice-studio",
       });
@@ -1861,33 +2000,37 @@ export function buildApiRouter(): express.Router {
       }
 
       let transcriptText = "";
-      try {
-        const response = await withRetry(() =>
-          v1betaAi.models.generateContent({
-            model: "gemini-3.5-transcribe",
-            contents: {
-              parts: [
-                { inlineData: { mimeType, data: base64Audio } },
-                { text: promptParts.join(" ") },
-              ],
-            },
-          })
-        );
-        transcriptText = response.text || "";
-      } catch (primaryErr) {
-        if (!isFailoverError(primaryErr)) throw primaryErr;
-        const fallbackResp = await withRetry(() =>
-          ai.models.generateContent({
-            model: "gemini-3.1-flash-lite",
-            contents: {
-              parts: [
-                { inlineData: { mimeType, data: base64Audio } },
-                { text: promptParts.join(" ") },
-              ],
-            },
-          })
-        );
-        transcriptText = fallbackResp.text || "";
+      let lastTranscribeErr: unknown = null;
+      const transcribeAttempts: Array<{ client: GoogleGenAI; model: string }> = [
+        { client: v1betaAi, model: "gemini-3.5-transcribe" },
+        { client: ai, model: "gemini-3.1-flash-lite" },
+        { client: ai, model: "gemini-2.5-flash" },
+        { client: ai, model: "gemini-2.5-flash-lite" },
+      ];
+      for (const attempt of transcribeAttempts) {
+        try {
+          const response = await withRetry(() =>
+            attempt.client.models.generateContent({
+              model: attempt.model,
+              contents: {
+                parts: [
+                  { inlineData: { mimeType, data: base64Audio } },
+                  { text: promptParts.join(" ") },
+                ],
+              },
+            })
+          );
+          if (response.text?.trim()) {
+            transcriptText = response.text;
+            break;
+          }
+        } catch (err) {
+          lastTranscribeErr = err;
+          if (!isFailoverError(err)) throw err;
+        }
+      }
+      if (!transcriptText && lastTranscribeErr) {
+        throw lastTranscribeErr;
       }
 
       res.json({
@@ -2249,7 +2392,10 @@ export function buildApiRouter(): express.Router {
         Boolean(toolDirective);
 
       const nativeAttempts: Array<{
-        model: "gemini-nano-banana-2.1" | "gemini-3.1-flash-lite-image";
+        model:
+          | "gemini-nano-banana-2.1"
+          | "gemini-3.1-flash-lite-image"
+          | "gemini-2.5-flash-image";
         useImageConfig: boolean;
         useTools: boolean;
       }> = wantsNanoBanana
@@ -2264,6 +2410,11 @@ export function buildApiRouter(): express.Router {
               useImageConfig: !isExtendedRatio,
               useTools: false,
             },
+            {
+              model: "gemini-2.5-flash-image",
+              useImageConfig: !isExtendedRatio,
+              useTools: false,
+            },
           ]
         : [
             {
@@ -2274,6 +2425,11 @@ export function buildApiRouter(): express.Router {
             {
               model: "gemini-nano-banana-2.1",
               useImageConfig: true,
+              useTools: false,
+            },
+            {
+              model: "gemini-2.5-flash-image",
+              useImageConfig: !isExtendedRatio,
               useTools: false,
             },
           ];
@@ -3692,19 +3848,29 @@ export function buildApiRouter(): express.Router {
       const embedOne = async (
         content: string | { parts: Array<Record<string, unknown>> }
       ): Promise<number[]> => {
-        const result = await withRetry(() =>
-          ai.models.embedContent({
-            model: "gemini-embedding-2",
-            contents: content as Parameters<
-              typeof ai.models.embedContent
-            >[0]["contents"],
-          })
-        );
-        const values = result.embeddings?.[0]?.values;
-        if (!values || values.length === 0) {
-          throw new Error("Embedding model returned an empty vector.");
+        let lastEmbedErr: unknown = null;
+        for (const embedModel of ["gemini-embedding-2", "gemini-embedding-001"]) {
+          try {
+            const result = await withRetry(() =>
+              ai.models.embedContent({
+                model: embedModel,
+                contents: content as Parameters<
+                  typeof ai.models.embedContent
+                >[0]["contents"],
+              })
+            );
+            const values = result.embeddings?.[0]?.values;
+            if (values && values.length > 0) {
+              return values;
+            }
+          } catch (err) {
+            lastEmbedErr = err;
+            if (!isFailoverError(err)) throw err;
+          }
         }
-        return values;
+        throw lastEmbedErr instanceof Error
+          ? lastEmbedErr
+          : new Error("Embedding model returned an empty vector.");
       };
 
       const queryVector = await embedOne(queryPart);
@@ -3944,7 +4110,7 @@ export function buildApiRouter(): express.Router {
     toolScope: string;
     previousPlan?: string;
     clientTimeZone?: string;
-  }): FreeResearchJob => {
+  }): { job: FreeResearchJob; runPromise: Promise<void> } => {
     pruneFreeResearchJobs();
     const jobId = `free-research-${crypto.randomUUID()}`;
     const job: FreeResearchJob = {
@@ -3967,7 +4133,7 @@ export function buildApiRouter(): express.Router {
     };
     freeResearchJobs.set(jobId, job);
 
-    void (async () => {
+    const runPromise = (async () => {
       try {
         const dtContext = buildCurrentDateTimeContext(opts.clientTimeZone);
         const useWebSearch =
@@ -3983,7 +4149,12 @@ export function buildApiRouter(): express.Router {
           const planPrompt = `${dtContext}\n\nCreate a clear, structured Deep Research plan for the following topic:\n"${opts.prompt}"\n\nInclude:\n1. Core Research Questions\n2. Key Dimensions & Comparison Criteria\n3. Target Source Types & Verification Steps\n4. Proposed Final Report Outline\n\nKeep it concise, actionable, and well-formatted in Markdown.`;
 
           let planText = "";
-          for (const candidate of ["gemini-4-hydrogen", "gemini-3.1-flash-lite"]) {
+          for (const candidate of [
+            "gemini-4-hydrogen",
+            "gemini-3.1-flash-lite",
+            "gemini-2.5-flash",
+            "gemini-2.5-flash-lite",
+          ]) {
             try {
               const resp = await withRetry(() =>
                 opts.ai.models.generateContent({
@@ -4047,12 +4218,18 @@ export function buildApiRouter(): express.Router {
             ? [
                 { model: "gemini-4-hydrogen", withSearch: true },
                 { model: "gemini-3.1-flash-lite", withSearch: true },
+                { model: "gemini-2.5-flash", withSearch: true },
+                { model: "gemini-2.5-flash-lite", withSearch: true },
                 { model: "gemini-4-hydrogen", withSearch: false },
                 { model: "gemini-3.1-flash-lite", withSearch: false },
+                { model: "gemini-2.5-flash", withSearch: false },
+                { model: "gemini-2.5-flash-lite", withSearch: false },
               ]
             : [
                 { model: "gemini-4-hydrogen", withSearch: false },
                 { model: "gemini-3.1-flash-lite", withSearch: false },
+                { model: "gemini-2.5-flash", withSearch: false },
+                { model: "gemini-2.5-flash-lite", withSearch: false },
               ];
 
         let lastErr: unknown;
@@ -4116,7 +4293,7 @@ export function buildApiRouter(): express.Router {
       }
     })();
 
-    return job;
+    return { job, runPromise };
   };
 
   router.post("/research/start", async (req, res) => {
@@ -4129,9 +4306,13 @@ export function buildApiRouter(): express.Router {
       const previousInteractionId = req.body?.previousInteractionId
         ? String(req.body.previousInteractionId)
         : undefined;
+      const previousOutput = req.body?.previousOutput
+        ? String(req.body.previousOutput)
+        : undefined;
       const clientTimeZone = req.body?.clientTimeZone
         ? String(req.body.clientTimeZone)
         : undefined;
+      const isServerless = Boolean(process.env.VERCEL);
 
       if (!prompt) {
         res
@@ -4142,17 +4323,30 @@ export function buildApiRouter(): express.Router {
 
       if (previousInteractionId?.startsWith("free-research-")) {
         const prevJob = freeResearchJobs.get(previousInteractionId);
-        const freeJob = launchFreeTierResearchJob({
+        const freeLaunch = launchFreeTierResearchJob({
           ai,
           prompt,
           collaborativePlanning: false,
           toolScope,
-          previousPlan: prevJob?.fullOutput,
+          previousPlan: prevJob?.fullOutput || previousOutput,
           clientTimeZone,
         });
+        if (isServerless) {
+          await freeLaunch.runPromise;
+          res.json({
+            interactionId: freeLaunch.job.id,
+            status: freeLaunch.job.status,
+            fullOutput: freeLaunch.job.fullOutput,
+            images: freeLaunch.job.images,
+            steps: freeLaunch.job.steps,
+            sources: freeLaunch.job.sources,
+            error: freeLaunch.job.error,
+          });
+          return;
+        }
         res.json({
-          interactionId: freeJob.id,
-          status: freeJob.status,
+          interactionId: freeLaunch.job.id,
+          status: freeLaunch.job.status,
         });
         return;
       }
@@ -4203,16 +4397,30 @@ export function buildApiRouter(): express.Router {
           throw interactionErr;
         }
         // Automatically run free-tier grounded Deep Research without needing a paid key
-        const freeJob = launchFreeTierResearchJob({
+        const freeLaunch = launchFreeTierResearchJob({
           ai,
           prompt,
           collaborativePlanning,
           toolScope,
+          previousPlan: previousOutput,
           clientTimeZone,
         });
+        if (isServerless) {
+          await freeLaunch.runPromise;
+          res.json({
+            interactionId: freeLaunch.job.id,
+            status: freeLaunch.job.status,
+            fullOutput: freeLaunch.job.fullOutput,
+            images: freeLaunch.job.images,
+            steps: freeLaunch.job.steps,
+            sources: freeLaunch.job.sources,
+            error: freeLaunch.job.error,
+          });
+          return;
+        }
         res.json({
-          interactionId: freeJob.id,
-          status: freeJob.status,
+          interactionId: freeLaunch.job.id,
+          status: freeLaunch.job.status,
         });
       }
     } catch (err) {
@@ -4282,11 +4490,19 @@ export function buildApiRouter(): express.Router {
 
       if (previousInteractionId.startsWith("free-research-")) {
         const job = freeResearchJobs.get(previousInteractionId);
-        const contextReport = job?.fullOutput
-          ? `Previous Research Report:\n${job.fullOutput.slice(0, 18000)}\n\nFollow-up question: ${prompt}`
+        const priorReport =
+          job?.fullOutput ||
+          (req.body?.previousOutput ? String(req.body.previousOutput) : "");
+        const contextReport = priorReport
+          ? `Previous Research Report:\n${priorReport.slice(0, 18000)}\n\nFollow-up question: ${prompt}`
           : prompt;
         let answer = "";
-        for (const candidate of ["gemini-4-hydrogen", "gemini-3.1-flash-lite"]) {
+        for (const candidate of [
+          "gemini-4-hydrogen",
+          "gemini-3.1-flash-lite",
+          "gemini-2.5-flash",
+          "gemini-2.5-flash-lite",
+        ]) {
           try {
             const resp = await withRetry(() =>
               ai.models.generateContent({
@@ -4379,7 +4595,14 @@ STRICT MEDICAL SAFETY & RELIABILITY MANDATES:
       .join("\n\n");
 
     let lastErr: unknown;
-    for (const candidate of ["gemini-4-hydrogen", "gemini-3.1-flash-lite"]) {
+    const medicalModels = [
+      "gemini-4-hydrogen",
+      "gemini-3.1-flash-lite",
+      "gemini-2.5-flash",
+      "gemini-2.5-flash-lite",
+    ];
+    for (let idx = 0; idx < medicalModels.length; idx += 1) {
+      const candidate = medicalModels[idx];
       try {
         const resp = await withRetry(() =>
           ai.models.generateContent({
@@ -4392,13 +4615,14 @@ STRICT MEDICAL SAFETY & RELIABILITY MANDATES:
             },
           })
         );
-        const raw = (resp.text || "{}").trim();
+        const raw = (resp.text || "{}")
+          .trim()
+          .replace(/^```(?:json)?\s*/i, "")
+          .replace(/\s*```$/i, "");
         return JSON.parse(raw) as T;
       } catch (err) {
         lastErr = err;
-        if (isFailoverError(err)) continue;
-        // Try fallback model once on JSON parse / schema mismatch too
-        if (candidate === "gemini-4-hydrogen") continue;
+        if (idx < medicalModels.length - 1) continue;
         throw err;
       }
     }
@@ -5458,7 +5682,12 @@ STRICT MEDICAL SAFETY & RELIABILITY MANDATES:
         .filter(Boolean)
         .join("\n\n");
 
-      const liveModels = ["gemini-3.1-flash-lite", "gemini-4-hydrogen"];
+      const liveModels = [
+        "gemini-3.1-flash-lite",
+        "gemini-4-hydrogen",
+        "gemini-2.5-flash",
+        "gemini-2.5-flash-lite",
+      ];
       let parsed: {
         userTranscript?: string;
         assistantText?: string;
@@ -5548,7 +5777,6 @@ STRICT MEDICAL SAFETY & RELIABILITY MANDATES:
         });
       }
 
-      // Synthesize spoken audio reply via Gemini 3.8 TTS (returns WAV base64)
       let replyAudioBase64 = "";
       try {
         const ttsResp = await v1betaAi.models.generateContent({
@@ -5575,11 +5803,40 @@ STRICT MEDICAL SAFETY & RELIABILITY MANDATES:
             },
           },
         });
-        replyAudioBase64 =
-          ttsResp.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data || "";
+        const inline = ttsResp.candidates?.[0]?.content?.parts?.[0]?.inlineData;
+        if (inline?.data) {
+          replyAudioBase64 = ensureWavBase64(inline.data, inline.mimeType);
+        }
       } catch {
-        // Return text transcript even if TTS is transiently throttled
         replyAudioBase64 = "";
+      }
+
+      if (!replyAudioBase64) {
+        try {
+          const fallbackTts = await v1betaAi.models.generateContent({
+            model: "gemini-2.5-flash-preview-tts",
+            contents: [
+              {
+                role: "user",
+                parts: [{ text: assistantText.slice(0, 1400) }],
+              },
+            ],
+            config: {
+              responseModalities: ["AUDIO"],
+              speechConfig: {
+                voiceConfig: {
+                  prebuiltVoiceConfig: { voiceName: safeVoice },
+                },
+              },
+            },
+          });
+          const inline = fallbackTts.candidates?.[0]?.content?.parts?.[0]?.inlineData;
+          if (inline?.data) {
+            replyAudioBase64 = ensureWavBase64(inline.data, inline.mimeType);
+          }
+        } catch {
+          replyAudioBase64 = "";
+        }
       }
 
       res.json({
@@ -5650,7 +5907,12 @@ STRICT MEDICAL SAFETY & RELIABILITY MANDATES:
           .join("\n\n"),
       });
 
-      const translateModels = ["gemini-3.1-flash-lite", "gemini-4-hydrogen"];
+      const translateModels = [
+        "gemini-3.1-flash-lite",
+        "gemini-4-hydrogen",
+        "gemini-2.5-flash",
+        "gemini-2.5-flash-lite",
+      ];
       let parsed: {
         sourceTranscript?: string;
         translatedText?: string;
@@ -5723,10 +5985,40 @@ STRICT MEDICAL SAFETY & RELIABILITY MANDATES:
             },
           },
         });
-        replyAudioBase64 =
-          ttsResp.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data || "";
+        const inline = ttsResp.candidates?.[0]?.content?.parts?.[0]?.inlineData;
+        if (inline?.data) {
+          replyAudioBase64 = ensureWavBase64(inline.data, inline.mimeType);
+        }
       } catch {
         replyAudioBase64 = "";
+      }
+
+      if (!replyAudioBase64) {
+        try {
+          const fallbackTts = await v1betaAi.models.generateContent({
+            model: "gemini-2.5-flash-preview-tts",
+            contents: [
+              {
+                role: "user",
+                parts: [{ text: translatedText.slice(0, 1400) }],
+              },
+            ],
+            config: {
+              responseModalities: ["AUDIO"],
+              speechConfig: {
+                voiceConfig: {
+                  prebuiltVoiceConfig: { voiceName: safeVoice },
+                },
+              },
+            },
+          });
+          const inline = fallbackTts.candidates?.[0]?.content?.parts?.[0]?.inlineData;
+          if (inline?.data) {
+            replyAudioBase64 = ensureWavBase64(inline.data, inline.mimeType);
+          }
+        } catch {
+          replyAudioBase64 = "";
+        }
       }
 
       res.json({
@@ -5754,6 +6046,44 @@ STRICT MEDICAL SAFETY & RELIABILITY MANDATES:
 // ---------------------------------------------------------------------------
 
 const apiApp = express();
+
+// Restore exact original /api/... subpath when Vercel rewrites /api/:path* -> /api/index?__metis_path=:path*
+apiApp.use((req, _res, next) => {
+  try {
+    const parsed = new URL(req.url || "/", "http://localhost");
+    const rewrittenPath = parsed.searchParams.get("__metis_path");
+    if (rewrittenPath !== null) {
+      parsed.searchParams.delete("__metis_path");
+      const cleanPath = rewrittenPath.replace(/^\/+/, "");
+      const qs = parsed.searchParams.toString();
+      req.url = cleanPath
+        ? `/api/${cleanPath}${qs ? `?${qs}` : ""}`
+        : `/api${qs ? `?${qs}` : ""}`;
+    } else if (
+      parsed.pathname === "/api/index" ||
+      parsed.pathname === "/api/index.js"
+    ) {
+      const origHeader =
+        (req.headers["x-vercel-original-path"] as string) ||
+        (req.headers["x-invoke-path"] as string) ||
+        (req.headers["x-matched-path"] as string) ||
+        "";
+      if (
+        origHeader &&
+        origHeader !== "/api/index" &&
+        origHeader !== "/api/index.js" &&
+        origHeader.startsWith("/api/")
+      ) {
+        const qs = parsed.searchParams.toString();
+        req.url = `${origHeader}${qs ? `?${qs}` : ""}`;
+      }
+    }
+  } catch {
+    // Keep original req.url
+  }
+  next();
+});
+
 apiApp.use(express.json({ limit: "60mb" }));
 apiApp.use(express.urlencoded({ extended: true, limit: "60mb" }));
 

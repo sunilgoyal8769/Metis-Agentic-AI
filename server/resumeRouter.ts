@@ -65,7 +65,12 @@ function extractJsonObject<T>(rawText: string): T {
   return JSON.parse(cleaned.slice(firstBrace, lastBrace + 1)) as T;
 }
 
-const RESUME_MODEL_CHAIN = ["gemini-4-hydrogen", "gemini-3.1-flash-lite"] as const;
+const RESUME_MODEL_CHAIN = [
+  "gemini-4-hydrogen",
+  "gemini-3.1-flash-lite",
+  "gemini-2.5-flash",
+  "gemini-2.5-flash-lite",
+] as const;
 
 async function runGeminiJson<T>(
   systemInstruction: string,
@@ -94,13 +99,17 @@ async function runGeminiJson<T>(
     } catch (err) {
       lastError = err;
       const msg = err instanceof Error ? err.message : String(err);
-      const isTransient =
+      const isRetryableOrMissing =
         msg.includes("503") ||
         msg.includes("429") ||
+        msg.includes("404") ||
+        msg.includes("NOT_FOUND") ||
+        msg.includes("is not found") ||
+        msg.includes("not supported") ||
         msg.includes("UNAVAILABLE") ||
         msg.includes("RESOURCE_EXHAUSTED") ||
         msg.includes("high demand");
-      if (!isTransient) {
+      if (!isRetryableOrMissing) {
         throw err;
       }
     }

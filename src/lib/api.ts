@@ -840,7 +840,16 @@ export async function startDeepResearch(payload: {
   includeCharts?: boolean;
   toolScope?: "all" | "google_search" | "url_context" | "code_execution";
   previousInteractionId?: string;
-}): Promise<{ interactionId: string; status: string }> {
+  previousOutput?: string;
+}): Promise<{
+  interactionId: string;
+  status: string;
+  fullOutput?: string;
+  images?: Array<{ dataUrl: string; mimeType: string }>;
+  steps?: DeepResearchProgressStep[];
+  sources?: GroundingSource[];
+  error?: string;
+}> {
   const res = await fetch(apiUrl("/api/research/start"), {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -849,10 +858,7 @@ export async function startDeepResearch(payload: {
       clientTimeZone: getClientTimeZone(),
     }),
   });
-  return parseJsonResponse<{ interactionId: string; status: string }>(
-    res,
-    "Failed to start Deep Research."
-  );
+  return parseJsonResponse(res, "Failed to start Deep Research.");
 }
 
 export async function pollDeepResearch(
@@ -870,6 +876,7 @@ export async function pollDeepResearch(
 export async function followUpDeepResearch(payload: {
   prompt: string;
   previousInteractionId: string;
+  previousOutput?: string;
 }): Promise<{ interactionId: string; answer: string }> {
   const res = await fetch(apiUrl("/api/research/followup"), {
     method: "POST",

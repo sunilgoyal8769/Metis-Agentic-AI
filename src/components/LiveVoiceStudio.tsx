@@ -844,7 +844,13 @@ export function LiveVoiceStudio({
         window.setTimeout(() => setContextNotice(null), 5000);
       };
 
-      const ws = new WebSocket(getLiveVoiceWsUrl());
+      const wsUrl = getLiveVoiceWsUrl();
+      if (/\.vercel\.app\b/i.test(wsUrl)) {
+        activateServerlessFallback();
+        return;
+      }
+
+      const ws = new WebSocket(wsUrl);
       wsRef.current = ws;
 
       connectTimeoutRef.current = window.setTimeout(() => {

@@ -396,7 +396,13 @@ export function LiveTranslateStudio() {
         setStatus("live");
       };
 
-      const ws = new WebSocket(getLiveTranslateWsUrl());
+      const wsUrl = getLiveTranslateWsUrl();
+      if (/\.vercel\.app\b/i.test(wsUrl)) {
+        activateServerlessFallback();
+        return;
+      }
+
+      const ws = new WebSocket(wsUrl);
       wsRef.current = ws;
 
       connectTimeoutRef.current = window.setTimeout(() => {

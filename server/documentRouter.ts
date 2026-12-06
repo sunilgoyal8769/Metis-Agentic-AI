@@ -94,7 +94,12 @@ function getDocAiClient(): GoogleGenAI {
   return cachedDocAi;
 }
 
-const DOC_MODEL_CHAIN = ["gemini-3.1-flash-lite", "gemini-4-hydrogen"];
+const DOC_MODEL_CHAIN = [
+  "gemini-3.1-flash-lite",
+  "gemini-4-hydrogen",
+  "gemini-2.5-flash",
+  "gemini-2.5-flash-lite",
+];
 
 function parseAiJson<T>(raw: string): T {
   const cleaned = raw
@@ -123,18 +128,21 @@ async function runDocJsonAi<T>(
   let lastErr: unknown;
   for (const model of DOC_MODEL_CHAIN) {
     try {
+      const cfg: Record<string, unknown> = {
+        systemInstruction:
+          systemInstruction ||
+          "You are Metis Document Studio's executive document architect. Produce thorough, publication-grade, well-structured, accurate content with zero placeholder filler. Keep JSON strings concise, properly escaped, and never repeat characters.",
+        responseMimeType: "application/json",
+        responseSchema,
+        maxOutputTokens: 8192,
+      };
+      if (!model.startsWith("gemini-4")) {
+        cfg.temperature = 0.35;
+      }
       const resp = await ai.models.generateContent({
         model,
         contents: prompt,
-        config: {
-          systemInstruction:
-            systemInstruction ||
-            "You are Metis Document Studio's executive document architect. Produce thorough, publication-grade, well-structured, accurate content with zero placeholder filler. Keep JSON strings concise, properly escaped, and never repeat characters.",
-          responseMimeType: "application/json",
-          responseSchema,
-          temperature: 0.35,
-          maxOutputTokens: 8192,
-        },
+        config: cfg,
       });
       const text = (resp.text || "{}").trim();
       return parseAiJson<T>(text);
