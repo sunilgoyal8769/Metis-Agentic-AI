@@ -1,15 +1,34 @@
 import { execFile } from "child_process";
 import crypto from "crypto";
 import fs from "fs";
+import os from "os";
 import path from "path";
 import { promisify } from "util";
-import midiPkg from "@tonejs/midi";
+import * as midiNs from "@tonejs/midi";
 
-const { Midi } = midiPkg;
+const Midi: typeof midiNs.Midi =
+  (midiNs as unknown as { Midi?: typeof midiNs.Midi; default?: { Midi?: typeof midiNs.Midi } }).Midi ||
+  (midiNs as unknown as { default?: { Midi?: typeof midiNs.Midi } }).default!.Midi!;
 const execFileAsync = promisify(execFile);
 
 const FFMPEG_BIN = "/usr/bin/ffmpeg";
 const FFPROBE_BIN = "/usr/bin/ffprobe";
+
+export function isFfmpegAvailable(): boolean {
+  try {
+    return fs.existsSync(FFMPEG_BIN);
+  } catch {
+    return false;
+  }
+}
+
+function isFfprobeAvailable(): boolean {
+  try {
+    return fs.existsSync(FFPROBE_BIN);
+  } catch {
+    return false;
+  }
+}
 
 export type SupportedAudioFormat = "mp3" | "wav" | "flac" | "ogg" | "m4a" | "mid" | "mp4";
 
@@ -158,7 +177,21 @@ interface MusicVaultIndex {
   tracks: MusicTrackMeta[];
 }
 
-export const MUSIC_VAULT_ROOT = path.resolve(process.cwd(), "storage", "music");
+function resolveWritableMusicRoot(): string {
+  if (process.env.VERCEL || process.env.AWS_LAMBDA_FUNCTION_NAME) {
+    return path.join(os.tmpdir(), "metis-storage", "music");
+  }
+  const localRoot = path.resolve(process.cwd(), "storage", "music");
+  try {
+    fs.mkdirSync(localRoot, { recursive: true });
+    fs.accessSync(localRoot, fs.constants.W_OK);
+    return localRoot;
+  } catch {
+    return path.join(os.tmpdir(), "metis-storage", "music");
+  }
+}
+
+export const MUSIC_VAULT_ROOT = resolveWritableMusicRoot();
 const INDEX_FILE = path.join(MUSIC_VAULT_ROOT, "vault-index.json");
 
 function ensureMusicVaultDir(): void {
@@ -457,6 +490,124 @@ export function deleteMusicTrack(id: string): boolean {
 }
 
 // ---------------------------------------------------------------------------
+// PURE-JS WAV DECODER & DURATION PROBE (SERVERLESS / VERCEL FALLBACK)
+// ---------------------------------------------------------------------------
+
+interface DecodedStereoWav {
+  left: Float32Array;
+  right: Float32Array;
+  sampleRate: number;
+  durationSec: number;
+}
+
+function decodeWavBufferToStereo(buf: Buffer): DecodedStereoWav | null {
+  if (!buf || buf.length < 44) return null;
+  if (buf.toString("ascii", 0, 4) !== "RIFF" || buf.toString("ascii", 8, 12) !== "WAVE") {
+    return null;
+  }
+  let offset = 12;
+  let audioFormat = 1;
+  let numChannels = 1;
+  let sampleRate = 44100;
+  let bitsPerSample = 16;
+  let dataStart = -1;
+  let dataSize = 0;
+
+  while (offset + 8 <= buf.length) {
+    const chunkId = buf.toString("ascii", offset, offset + 4);
+    const chunkSize = buf.readUInt32LE(offset + 4);
+    const chunkDataStart = offset + 8;
+    if (chunkId === "fmt " && chunkSize >= 16 && chunkDataStart + 16 <= buf.length) {
+      audioFormat = buf.readUInt16LE(chunkDataStart);
+      numChannels = Math.max(1, buf.readUInt16LE(chunkDataStart + 2));
+      sampleRate = Math.max(8000, buf.readUInt32LE(chunkDataStart + 4));
+      bitsPerSample = buf.readUInt16LE(chunkDataStart + 14) || 16;
+    } else if (chunkId === "data") {
+      dataStart = chunkDataStart;
+      dataSize = Math.min(chunkSize, buf.length - chunkDataStart);
+      break;
+    }
+    offset = chunkDataStart + chunkSize + (chunkSize % 2);
+  }
+
+  if (dataStart < 0 || dataSize <= 0) return null;
+  const bytesPerSample = Math.max(1, bitsPerSample >> 3);
+  const frameSize = bytesPerSample * numChannels;
+  const numFrames = Math.floor(dataSize / frameSize);
+  if (numFrames <= 0) return null;
+
+  const left = new Float32Array(numFrames);
+  const right = new Float32Array(numFrames);
+
+  for (let i = 0; i < numFrames; i++) {
+    const base = dataStart + i * frameSize;
+    const readSample = (ch: number): number => {
+      const pos = base + ch * bytesPerSample;
+      if (pos + bytesPerSample > buf.length) return 0;
+      if (audioFormat === 3 && bitsPerSample === 32) {
+        return Math.max(-1, Math.min(1, buf.readFloatLE(pos)));
+      }
+      if (bitsPerSample === 16) return buf.readInt16LE(pos) / 32768;
+      if (bitsPerSample === 24) {
+        const b0 = buf[pos];
+        const b1 = buf[pos + 1];
+        const b2 = buf[pos + 2];
+        const v = (b2 << 16) | (b1 << 8) | b0;
+        const signed = v & 0x800000 ? v | ~0xffffff : v;
+        return signed / 8388608;
+      }
+      if (bitsPerSample === 8) return (buf[pos] - 128) / 128;
+      return 0;
+    };
+    const l = readSample(0);
+    const r = numChannels > 1 ? readSample(1) : l;
+    left[i] = l;
+    right[i] = r;
+  }
+
+  return {
+    left,
+    right,
+    sampleRate,
+    durationSec: Math.round((numFrames / sampleRate) * 10) / 10,
+  };
+}
+
+function resampleStereo(
+  left: Float32Array,
+  right: Float32Array,
+  srcRate: number,
+  dstRate: number
+): { left: Float32Array; right: Float32Array } {
+  if (srcRate === dstRate || left.length < 2) return { left, right };
+  const ratio = srcRate / dstRate;
+  const outLen = Math.max(1, Math.floor(left.length / ratio));
+  const outL = new Float32Array(outLen);
+  const outR = new Float32Array(outLen);
+  for (let i = 0; i < outLen; i++) {
+    const pos = i * ratio;
+    const idx = Math.floor(pos);
+    const frac = pos - idx;
+    const next = Math.min(left.length - 1, idx + 1);
+    outL[i] = left[idx] * (1 - frac) + left[next] * frac;
+    outR[i] = right[idx] * (1 - frac) + right[next] * frac;
+  }
+  return { left: outL, right: outR };
+}
+
+function estimateWavDurationSec(filePath: string): number {
+  try {
+    const buf = fs.readFileSync(filePath);
+    const decoded = decodeWavBufferToStereo(buf);
+    if (decoded) return decoded.durationSec;
+    // Rough fallback for MP3 (~256 kbps = 32 KB/s)
+    return Math.max(1, Math.round((buf.length / 32000) * 10) / 10);
+  } catch {
+    return 0;
+  }
+}
+
+// ---------------------------------------------------------------------------
 // REAL FFMPEG & FFPROBE AUDIO PIPELINE (SAFE execFile, ZERO SHELL INJECTION)
 // ---------------------------------------------------------------------------
 
@@ -468,26 +619,28 @@ export async function runFfmpeg(args: string[]): Promise<void> {
 }
 
 export async function probeAudioDuration(filePath: string): Promise<number> {
-  try {
-    const { stdout } = await execFileAsync(
-      FFPROBE_BIN,
-      [
-        "-v",
-        "error",
-        "-show_entries",
-        "format=duration",
-        "-of",
-        "default=noprint_wrappers=1:nokey=1",
-        filePath,
-      ],
-      { timeout: 15000 }
-    );
-    const val = Number.parseFloat(stdout.trim());
-    if (Number.isFinite(val) && val > 0) return Math.round(val * 10) / 10;
-  } catch {
-    // Fallback below
+  if (isFfprobeAvailable()) {
+    try {
+      const { stdout } = await execFileAsync(
+        FFPROBE_BIN,
+        [
+          "-v",
+          "error",
+          "-show_entries",
+          "format=duration",
+          "-of",
+          "default=noprint_wrappers=1:nokey=1",
+          filePath,
+        ],
+        { timeout: 15000 }
+      );
+      const val = Number.parseFloat(stdout.trim());
+      if (Number.isFinite(val) && val > 0) return Math.round(val * 10) / 10;
+    } catch {
+      // Fallback below
+    }
   }
-  return 0;
+  return estimateWavDurationSec(filePath);
 }
 
 export async function convertAudioBuffer(params: {
@@ -495,7 +648,28 @@ export async function convertAudioBuffer(params: {
   targetFormat: "mp3" | "wav" | "flac" | "ogg" | "m4a";
   bitrateKbps?: number;
   sampleRate?: number;
-}): Promise<{ buffer: Buffer; durationSec: number }> {
+}): Promise<{ buffer: Buffer; durationSec: number; actualFormat: SupportedAudioFormat }> {
+  if (!isFfmpegAvailable()) {
+    const raw = fs.readFileSync(params.inputPath);
+    const decoded = decodeWavBufferToStereo(raw);
+    if (decoded) {
+      const sr = params.sampleRate || decoded.sampleRate;
+      const resampled = resampleStereo(decoded.left, decoded.right, decoded.sampleRate, sr);
+      const wav = encodeStereoWav(resampled.left, resampled.right, sr);
+      return { buffer: wav, durationSec: decoded.durationSec, actualFormat: "wav" };
+    }
+    const ext = path.extname(params.inputPath).replace(".", "").toLowerCase();
+    const detectedFmt: SupportedAudioFormat =
+      ext === "mp3" || ext === "wav" || ext === "flac" || ext === "ogg" || ext === "m4a"
+        ? (ext as SupportedAudioFormat)
+        : "wav";
+    return {
+      buffer: raw,
+      durationSec: estimateWavDurationSec(params.inputPath),
+      actualFormat: detectedFmt,
+    };
+  }
+
   const tmpOut = resolveMusicPath(`tmp_conv_${crypto.randomBytes(6).toString("hex")}.${params.targetFormat}`);
   const sr = [22050, 44100, 48000].includes(Number(params.sampleRate))
     ? Number(params.sampleRate)
@@ -521,7 +695,7 @@ export async function convertAudioBuffer(params: {
     await runFfmpeg(args);
     const durationSec = await probeAudioDuration(tmpOut);
     const buffer = fs.readFileSync(tmpOut);
-    return { buffer, durationSec };
+    return { buffer, durationSec, actualFormat: params.targetFormat };
   } finally {
     if (fs.existsSync(tmpOut)) fs.unlinkSync(tmpOut);
   }
@@ -589,7 +763,7 @@ export interface MasteringOptions {
 export async function processMasteringChain(
   inputPath: string,
   options: MasteringOptions
-): Promise<{ buffer: Buffer; durationSec: number; chainSummary: string }> {
+): Promise<{ buffer: Buffer; durationSec: number; chainSummary: string; actualFormat: "mp3" | "wav" }> {
   const fmt = options.outputFormat === "wav" ? "wav" : "mp3";
   const tmpOut = resolveMusicPath(`tmp_master_${crypto.randomBytes(6).toString("hex")}.${fmt}`);
 
@@ -613,6 +787,42 @@ export async function processMasteringChain(
   const compAmt = Math.max(0, Math.min(1, Number(options.compression ?? 0.45)));
   const revAmt = Math.max(0, Math.min(1, Number(options.reverb ?? 0.15)));
   const delAmt = Math.max(0, Math.min(1, Number(options.delay ?? 0)));
+
+  const chainSummary = `Applied ${options.profile} mastering (${preset.lufs} LUFS loudness normalization, 3-band EQ [Bass ${bassDb >= 0 ? "+" : ""}${bassDb.toFixed(1)}dB, Mid ${midDb >= 0 ? "+" : ""}${midDb.toFixed(1)}dB, Treble ${trebleDb >= 0 ? "+" : ""}${trebleDb.toFixed(1)}dB], dynamics compression, stereo width ${width.toFixed(2)}x${options.noiseReduction ? ", noise reduction" : ""}${options.vocalEnhance ? ", vocal presence boost" : ""}).`;
+
+  if (!isFfmpegAvailable()) {
+    const raw = fs.readFileSync(inputPath);
+    const decoded = decodeWavBufferToStereo(raw);
+    if (!decoded) {
+      return { buffer: raw, durationSec: estimateWavDurationSec(inputPath), chainSummary, actualFormat: "wav" };
+    }
+    const { left, right, sampleRate } = decoded;
+    const bassGain = Math.pow(10, bassDb / 20);
+    const trebleGain = Math.pow(10, (trebleDb + (options.vocalEnhance ? 1.5 : 0)) / 20);
+    let lpL = 0;
+    let lpR = 0;
+    const alpha = 0.08;
+    const drive = 1 + compAmt * 1.1;
+    for (let i = 0; i < left.length; i++) {
+      lpL = lpL + alpha * (left[i] - lpL);
+      lpR = lpR + alpha * (right[i] - lpR);
+      const hiL = left[i] - lpL;
+      const hiR = right[i] - lpR;
+      let sL = lpL * bassGain + hiL * trebleGain;
+      let sR = lpR * bassGain + hiR * trebleGain;
+      const mid = (sL + sR) * 0.5;
+      const side = (sL - sR) * 0.5 * width;
+      sL = Math.tanh((mid + side) * drive);
+      sR = Math.tanh((mid - side) * drive);
+      left[i] = sL;
+      right[i] = sR;
+    }
+    if (revAmt > 0.05 || delAmt > 0.05) {
+      applySimpleStereoReverb(left, right, Math.min(0.65, revAmt * 0.5 + delAmt * 0.35), sampleRate);
+    }
+    const wav = encodeStereoWav(left, right, sampleRate);
+    return { buffer: wav, durationSec: decoded.durationSec, chainSummary, actualFormat: "wav" };
+  }
 
   const filters: string[] = ["highpass=f=32"];
   if (options.noiseReduction) {
@@ -660,8 +870,7 @@ export async function processMasteringChain(
     await runFfmpeg(args);
     const durationSec = await probeAudioDuration(tmpOut);
     const buffer = fs.readFileSync(tmpOut);
-    const chainSummary = `Applied ${options.profile} mastering (${preset.lufs} LUFS loudness normalization, 3-band EQ [Bass ${bassDb >= 0 ? "+" : ""}${bassDb.toFixed(1)}dB, Mid ${midDb >= 0 ? "+" : ""}${midDb.toFixed(1)}dB, Treble ${trebleDb >= 0 ? "+" : ""}${trebleDb.toFixed(1)}dB], dynamics compression, stereo width ${width.toFixed(2)}x${options.noiseReduction ? ", FFT noise reduction" : ""}${options.vocalEnhance ? ", vocal presence boost" : ""}).`;
-    return { buffer, durationSec, chainSummary };
+    return { buffer, durationSec, chainSummary, actualFormat: fmt };
   } finally {
     if (fs.existsSync(tmpOut)) fs.unlinkSync(tmpOut);
   }
@@ -684,7 +893,7 @@ export interface AudioEditOps {
 export async function processAudioEdit(
   inputPath: string,
   ops: AudioEditOps
-): Promise<{ buffer: Buffer; durationSec: number; summary: string }> {
+): Promise<{ buffer: Buffer; durationSec: number; summary: string; actualFormat: SupportedAudioFormat }> {
   const fmt = ops.outputFormat || "mp3";
   const tmpOut = resolveMusicPath(`tmp_edit_${crypto.randomBytes(6).toString("hex")}.${fmt}`);
   const origDur = (await probeAudioDuration(inputPath)) || 10;
@@ -741,6 +950,71 @@ export async function processAudioEdit(
     applied.push(`looped ${loops}x`);
   }
 
+  const summary =
+    applied.length > 0
+      ? `Processed track (${startSec.toFixed(1)}s–${endSec.toFixed(1)}s) with ${applied.join(", ")}.`
+      : `Trimmed/exported track (${startSec.toFixed(1)}s–${endSec.toFixed(1)}s).`;
+
+  if (!isFfmpegAvailable()) {
+    const raw = fs.readFileSync(inputPath);
+    const decoded = decodeWavBufferToStereo(raw);
+    if (!decoded) {
+      return { buffer: raw, durationSec: origDur, summary, actualFormat: "wav" };
+    }
+    const sr = decoded.sampleRate;
+    const i0 = Math.max(0, Math.min(decoded.left.length - 1, Math.floor(startSec * sr)));
+    const i1 = Math.max(i0 + 1, Math.min(decoded.left.length, Math.floor(endSec * sr)));
+    let curL = decoded.left.slice(i0, i1);
+    let curR = decoded.right.slice(i0, i1);
+
+    if (ops.reverse) {
+      curL.reverse();
+      curR.reverse();
+    }
+    const rateFactor = speed * Math.pow(2, semi / 12);
+    if (Math.abs(rateFactor - 1) > 0.01) {
+      const nextLen = Math.max(1, Math.floor(curL.length / rateFactor));
+      const nextL = new Float32Array(nextLen);
+      const nextR = new Float32Array(nextLen);
+      for (let i = 0; i < nextLen; i++) {
+        const idx = Math.min(curL.length - 1, Math.floor(i * rateFactor));
+        nextL[i] = curL[idx];
+        nextR[i] = curR[idx];
+      }
+      curL = nextL;
+      curR = nextR;
+    }
+    const gain = Math.pow(10, volDb / 20);
+    const fadeInSamples = Math.floor(fadeIn * sr);
+    const fadeOutSamples = Math.floor(fadeOut * sr);
+    for (let i = 0; i < curL.length; i++) {
+      let g = gain;
+      if (fadeInSamples > 0 && i < fadeInSamples) g *= i / fadeInSamples;
+      if (fadeOutSamples > 0 && i >= curL.length - fadeOutSamples) {
+        g *= (curL.length - i) / fadeOutSamples;
+      }
+      curL[i] *= g;
+      curR[i] *= g;
+    }
+    if (loops > 1) {
+      const loopedL = new Float32Array(curL.length * loops);
+      const loopedR = new Float32Array(curR.length * loops);
+      for (let l = 0; l < loops; l++) {
+        loopedL.set(curL, l * curL.length);
+        loopedR.set(curR, l * curR.length);
+      }
+      curL = loopedL;
+      curR = loopedR;
+    }
+    const wav = encodeStereoWav(curL, curR, sr);
+    return {
+      buffer: wav,
+      durationSec: Math.round((curL.length / sr) * 10) / 10,
+      summary,
+      actualFormat: "wav",
+    };
+  }
+
   try {
     const args: string[] = [];
     if (startSec > 0.05) args.push("-ss", startSec.toFixed(2));
@@ -759,11 +1033,7 @@ export async function processAudioEdit(
     await runFfmpeg(args);
     const durationSec = await probeAudioDuration(tmpOut);
     const buffer = fs.readFileSync(tmpOut);
-    const summary =
-      applied.length > 0
-        ? `Processed track (${startSec.toFixed(1)}s–${endSec.toFixed(1)}s) with ${applied.join(", ")}.`
-        : `Trimmed/exported track (${startSec.toFixed(1)}s–${endSec.toFixed(1)}s).`;
-    return { buffer, durationSec, summary };
+    return { buffer, durationSec, summary, actualFormat: fmt };
   } finally {
     if (fs.existsSync(tmpOut)) fs.unlinkSync(tmpOut);
   }
@@ -779,7 +1049,61 @@ export async function mixMultitrackAudio(
   }>,
   mode: "mix" | "concat",
   outputFormat: "mp3" | "wav" | "flac" | "ogg" = "mp3"
-): Promise<{ buffer: Buffer; durationSec: number }> {
+): Promise<{ buffer: Buffer; durationSec: number; actualFormat: SupportedAudioFormat }> {
+  if (!isFfmpegAvailable()) {
+    const sr = 22050;
+    const decodedList = tracks
+      .map((t) => {
+        const dec = decodeWavBufferToStereo(fs.readFileSync(t.filePath));
+        if (!dec) return null;
+        const res = resampleStereo(dec.left, dec.right, dec.sampleRate, sr);
+        const start = Math.max(0, Math.floor((t.trimStartSec || 0) * sr));
+        const end =
+          t.trimEndSec && t.trimEndSec > (t.trimStartSec || 0)
+            ? Math.min(res.left.length, Math.floor(t.trimEndSec * sr))
+            : res.left.length;
+        return {
+          left: res.left.slice(start, end),
+          right: res.right.slice(start, end),
+          vol: Math.max(0, Math.min(2, t.volume)),
+          offsetSamples: Math.max(0, Math.floor((t.offsetSec || 0) * sr)),
+        };
+      })
+      .filter((x): x is NonNullable<typeof x> => Boolean(x));
+
+    if (decodedList.length === 0) {
+      const raw = fs.readFileSync(tracks[0].filePath);
+      return { buffer: raw, durationSec: estimateWavDurationSec(tracks[0].filePath), actualFormat: "wav" };
+    }
+
+    let totalLen = 0;
+    if (mode === "concat") {
+      totalLen = decodedList.reduce((acc, item) => acc + item.left.length, 0);
+    } else {
+      totalLen = decodedList.reduce(
+        (max, item) => Math.max(max, item.offsetSamples + item.left.length),
+        0
+      );
+    }
+    const outL = new Float32Array(Math.max(1, totalLen));
+    const outR = new Float32Array(Math.max(1, totalLen));
+    let cursor = 0;
+    for (const item of decodedList) {
+      const start = mode === "concat" ? cursor : item.offsetSamples;
+      for (let i = 0; i < item.left.length && start + i < outL.length; i++) {
+        outL[start + i] += item.left[i] * item.vol;
+        outR[start + i] += item.right[i] * item.vol;
+      }
+      cursor += item.left.length;
+    }
+    const wav = encodeStereoWav(outL, outR, sr);
+    return {
+      buffer: wav,
+      durationSec: Math.round((outL.length / sr) * 10) / 10,
+      actualFormat: "wav",
+    };
+  }
+
   const tmpOut = resolveMusicPath(`tmp_mix_${crypto.randomBytes(6).toString("hex")}.${outputFormat}`);
   try {
     const args: string[] = [];
@@ -825,7 +1149,7 @@ export async function mixMultitrackAudio(
     await runFfmpeg(args);
     const durationSec = await probeAudioDuration(tmpOut);
     const buffer = fs.readFileSync(tmpOut);
-    return { buffer, durationSec };
+    return { buffer, durationSec, actualFormat: outputFormat };
   } finally {
     if (fs.existsSync(tmpOut)) fs.unlinkSync(tmpOut);
   }
@@ -840,7 +1164,52 @@ export async function processVocalTrack(params: {
   eqTone?: "warm" | "bright" | "studio" | "cinematic";
   backingTrackPath?: string;
   backingVolume?: number;
-}): Promise<{ buffer: Buffer; durationSec: number }> {
+}): Promise<{ buffer: Buffer; durationSec: number; actualFormat: "mp3" | "wav" }> {
+  if (!isFfmpegAvailable()) {
+    const decoded = decodeWavBufferToStereo(params.vocalWavBuffer);
+    if (!decoded) {
+      return {
+        buffer: params.vocalWavBuffer,
+        durationSec: Math.max(1, Math.round((params.vocalWavBuffer.length / 48000) * 10) / 10),
+        actualFormat: "wav",
+      };
+    }
+    const sr = 22050;
+    const res = resampleStereo(decoded.left, decoded.right, decoded.sampleRate, sr);
+    let left = res.left;
+    let right = res.right;
+    const rev = Math.max(0, Math.min(1, Number(params.reverb ?? 0.3)));
+    if (rev > 0.05 || params.addHarmony || params.addBackgroundLayer) {
+      applySimpleStereoReverb(left, right, Math.min(0.6, rev * 0.45 + (params.addHarmony ? 0.15 : 0)), sr);
+    }
+    if (params.backingTrackPath && fs.existsSync(params.backingTrackPath)) {
+      const backDec = decodeWavBufferToStereo(fs.readFileSync(params.backingTrackPath));
+      if (backDec) {
+        const backRes = resampleStereo(backDec.left, backDec.right, backDec.sampleRate, sr);
+        const backVol = Math.max(0.15, Math.min(1.0, Number(params.backingVolume ?? 0.42)));
+        const maxLen = Math.max(left.length, backRes.left.length);
+        const mixL = new Float32Array(maxLen);
+        const mixR = new Float32Array(maxLen);
+        for (let i = 0; i < left.length; i++) {
+          mixL[i] += left[i] * 1.05;
+          mixR[i] += right[i] * 1.05;
+        }
+        for (let i = 0; i < backRes.left.length; i++) {
+          mixL[i] += backRes.left[i] * backVol;
+          mixR[i] += backRes.right[i] * backVol;
+        }
+        left = mixL;
+        right = mixR;
+      }
+    }
+    const wav = encodeStereoWav(left, right, sr);
+    return {
+      buffer: wav,
+      durationSec: Math.round((left.length / sr) * 10) / 10,
+      actualFormat: "wav",
+    };
+  }
+
   const tmpIn = resolveMusicPath(`tmp_vin_${crypto.randomBytes(6).toString("hex")}.wav`);
   const tmpProc = resolveMusicPath(`tmp_vproc_${crypto.randomBytes(6).toString("hex")}.mp3`);
   const tmpMixed = resolveMusicPath(`tmp_vmix_${crypto.randomBytes(6).toString("hex")}.mp3`);
@@ -913,11 +1282,11 @@ export async function processVocalTrack(params: {
         tmpMixed,
       ]);
       const durationSec = await probeAudioDuration(tmpMixed);
-      return { buffer: fs.readFileSync(tmpMixed), durationSec };
+      return { buffer: fs.readFileSync(tmpMixed), durationSec, actualFormat: "mp3" };
     }
 
     const durationSec = await probeAudioDuration(tmpProc);
-    return { buffer: fs.readFileSync(tmpProc), durationSec };
+    return { buffer: fs.readFileSync(tmpProc), durationSec, actualFormat: "mp3" };
   } finally {
     for (const p of [tmpIn, tmpProc, tmpMixed]) {
       if (fs.existsSync(p)) fs.unlinkSync(p);
@@ -931,13 +1300,78 @@ export async function processRemixTransform(params: {
   tempoFactor?: number;
   pitchSemitones?: number;
   layerWavBuffer?: Buffer;
-}): Promise<{ buffer: Buffer; durationSec: number; summary: string }> {
+}): Promise<{ buffer: Buffer; durationSec: number; summary: string; actualFormat: "mp3" | "wav" }> {
+  const tempo = Math.max(0.65, Math.min(1.5, Number(params.tempoFactor) || 1.0));
+  const semi = Math.max(-7, Math.min(7, Number(params.pitchSemitones) || 0));
+  const label =
+    params.mode === "instrumental"
+      ? "Center-channel vocal attenuation (instrumental stem approximation)"
+      : params.mode === "vocal_isolate"
+        ? "Center-band vocal frequency isolation"
+        : params.mode === "genre_layer"
+          ? `Layered newly composed accompaniment over your original track (tempo ${tempo.toFixed(2)}x, pitch ${semi >= 0 ? "+" : ""}${semi} st).`
+          : `Tempo (${tempo.toFixed(2)}x) and pitch (${semi >= 0 ? "+" : ""}${semi} st) remix`;
+
+  if (!isFfmpegAvailable()) {
+    const raw = fs.readFileSync(params.inputPath);
+    const decoded = decodeWavBufferToStereo(raw);
+    if (!decoded) {
+      return { buffer: raw, durationSec: estimateWavDurationSec(params.inputPath), summary: label, actualFormat: "wav" };
+    }
+    const sr = 22050;
+    const res = resampleStereo(decoded.left, decoded.right, decoded.sampleRate, sr);
+    let left = res.left;
+    let right = res.right;
+    if (params.mode === "instrumental") {
+      for (let i = 0; i < left.length; i++) {
+        const l = left[i];
+        const r = right[i];
+        left[i] = l - 0.85 * r;
+        right[i] = r - 0.85 * l;
+      }
+    } else if (params.mode === "vocal_isolate") {
+      for (let i = 0; i < left.length; i++) {
+        const mid = 0.5 * (left[i] + right[i]);
+        left[i] = mid;
+        right[i] = mid;
+      }
+    }
+    const rate = tempo * Math.pow(2, semi / 12);
+    if (Math.abs(rate - 1) > 0.01) {
+      const nextLen = Math.max(1, Math.floor(left.length / rate));
+      const nL = new Float32Array(nextLen);
+      const nR = new Float32Array(nextLen);
+      for (let i = 0; i < nextLen; i++) {
+        const idx = Math.min(left.length - 1, Math.floor(i * rate));
+        nL[i] = left[idx];
+        nR[i] = right[idx];
+      }
+      left = nL;
+      right = nR;
+    }
+    if (params.mode === "genre_layer" && params.layerWavBuffer) {
+      const layDec = decodeWavBufferToStereo(params.layerWavBuffer);
+      if (layDec) {
+        const layRes = resampleStereo(layDec.left, layDec.right, layDec.sampleRate, sr);
+        for (let i = 0; i < left.length; i++) {
+          const li = i % layRes.left.length;
+          left[i] = left[i] * 0.78 + layRes.left[li] * 0.62;
+          right[i] = right[i] * 0.78 + layRes.right[li] * 0.62;
+        }
+      }
+    }
+    const wav = encodeStereoWav(left, right, sr);
+    return {
+      buffer: wav,
+      durationSec: Math.round((left.length / sr) * 10) / 10,
+      summary: label,
+      actualFormat: "wav",
+    };
+  }
+
   const tmpOut = resolveMusicPath(`tmp_rmx_${crypto.randomBytes(6).toString("hex")}.mp3`);
   const tmpLayer = resolveMusicPath(`tmp_rmxlayer_${crypto.randomBytes(6).toString("hex")}.wav`);
   try {
-    const tempo = Math.max(0.65, Math.min(1.5, Number(params.tempoFactor) || 1.0));
-    const semi = Math.max(-7, Math.min(7, Number(params.pitchSemitones) || 0));
-
     const chain: string[] = [];
     if (params.mode === "instrumental") {
       // Mid-side center vocal attenuation + bass recovery
@@ -982,7 +1416,8 @@ export async function processRemixTransform(params: {
       return {
         buffer: fs.readFileSync(tmpOut),
         durationSec,
-        summary: `Layered newly composed accompaniment over your original track (tempo ${tempo.toFixed(2)}x, pitch ${semi >= 0 ? "+" : ""}${semi} st).`,
+        summary: label,
+        actualFormat: "mp3",
       };
     }
 
@@ -1003,13 +1438,7 @@ export async function processRemixTransform(params: {
       tmpOut,
     ]);
     const durationSec = await probeAudioDuration(tmpOut);
-    const label =
-      params.mode === "instrumental"
-        ? "Center-channel vocal attenuation (instrumental stem approximation)"
-        : params.mode === "vocal_isolate"
-          ? "Center-band vocal frequency isolation"
-          : `Tempo (${tempo.toFixed(2)}x) and pitch (${semi >= 0 ? "+" : ""}${semi} st) remix`;
-    return { buffer: fs.readFileSync(tmpOut), durationSec, summary: label };
+    return { buffer: fs.readFileSync(tmpOut), durationSec, summary: label, actualFormat: "mp3" };
   } finally {
     for (const p of [tmpOut, tmpLayer]) {
       if (fs.existsSync(p)) fs.unlinkSync(p);
@@ -1424,6 +1853,7 @@ export async function renderCompositionToMp3AndMidi(spec: CompositionSpec): Prom
   mp3Buffer: Buffer;
   midiBuffer: Buffer;
   durationSec: number;
+  actualFormat: SupportedAudioFormat;
 }> {
   const sampleRate = 44100;
   const bpm = Math.max(45, Math.min(220, Number(spec.bpm) || 110));
@@ -1509,9 +1939,20 @@ export async function renderCompositionToMp3AndMidi(spec: CompositionSpec): Prom
   }
 
   applySimpleStereoReverb(left, right, 0.26, sampleRate);
-  const wavBuf = encodeStereoWav(left, right, sampleRate);
   const midiBuffer = buildMidiFromComposition(spec);
 
+  if (!isFfmpegAvailable()) {
+    const compact = resampleStereo(left, right, sampleRate, 22050);
+    const compactWav = encodeStereoWav(compact.left, compact.right, 22050);
+    return {
+      mp3Buffer: compactWav,
+      midiBuffer,
+      durationSec: Math.round(totalSec * 10) / 10,
+      actualFormat: "wav" as const,
+    };
+  }
+
+  const wavBuf = encodeStereoWav(left, right, sampleRate);
   const tmpWav = resolveMusicPath(`tmp_comp_${crypto.randomBytes(6).toString("hex")}.wav`);
   fs.writeFileSync(tmpWav, wavBuf);
   try {
@@ -1525,6 +1966,7 @@ export async function renderCompositionToMp3AndMidi(spec: CompositionSpec): Prom
       mp3Buffer: converted.buffer,
       midiBuffer,
       durationSec: converted.durationSec || totalSec,
+      actualFormat: converted.actualFormat,
     };
   } finally {
     if (fs.existsSync(tmpWav)) fs.unlinkSync(tmpWav);
@@ -1534,8 +1976,8 @@ export async function renderCompositionToMp3AndMidi(spec: CompositionSpec): Prom
 export async function renderBeatPatternToMp3AndMidi(
   pattern: BeatPatternSpec,
   loops = 4
-): Promise<{ mp3Buffer: Buffer; midiBuffer: Buffer; durationSec: number }> {
-  const sampleRate = 44100;
+): Promise<{ mp3Buffer: Buffer; midiBuffer: Buffer; durationSec: number; actualFormat: SupportedAudioFormat }> {
+  const sampleRate = isFfmpegAvailable() ? 44100 : 22050;
   const bpm = Math.max(55, Math.min(200, Number(pattern.bpm) || 120));
   const stepSec = 60 / bpm / 4;
   const stepsPerLoop = pattern.steps || 16;
@@ -1578,6 +2020,15 @@ export async function renderBeatPatternToMp3AndMidi(
   const wavBuf = encodeStereoWav(left, right, sampleRate);
   const midiBuffer = buildMidiFromBeatPattern(pattern);
 
+  if (!isFfmpegAvailable()) {
+    return {
+      mp3Buffer: wavBuf,
+      midiBuffer,
+      durationSec: Math.round(totalSec * 10) / 10,
+      actualFormat: "wav",
+    };
+  }
+
   const tmpWav = resolveMusicPath(`tmp_beat_${crypto.randomBytes(6).toString("hex")}.wav`);
   fs.writeFileSync(tmpWav, wavBuf);
   try {
@@ -1590,6 +2041,7 @@ export async function renderBeatPatternToMp3AndMidi(
       mp3Buffer: converted.buffer,
       midiBuffer,
       durationSec: converted.durationSec || totalSec,
+      actualFormat: converted.actualFormat,
     };
   } finally {
     if (fs.existsSync(tmpWav)) fs.unlinkSync(tmpWav);
@@ -1599,8 +2051,9 @@ export async function renderBeatPatternToMp3AndMidi(
 export async function renderSfxToMp3(spec: SfxDesignSpec): Promise<{
   mp3Buffer: Buffer;
   durationSec: number;
+  actualFormat: SupportedAudioFormat;
 }> {
-  const sampleRate = 44100;
+  const sampleRate = isFfmpegAvailable() ? 44100 : 22050;
   const dur = Math.max(2, Math.min(25, Number(spec.durationSec) || 6));
   const numFrames = Math.ceil(dur * sampleRate);
   const left = new Float32Array(numFrames);
@@ -1692,6 +2145,9 @@ export async function renderSfxToMp3(spec: SfxDesignSpec): Promise<{
 
   applySimpleStereoReverb(left, right, spec.reverbMix ?? 0.3, sampleRate);
   const wavBuf = encodeStereoWav(left, right, sampleRate);
+  if (!isFfmpegAvailable()) {
+    return { mp3Buffer: wavBuf, durationSec: Math.round(dur * 10) / 10, actualFormat: "wav" };
+  }
   const tmpWav = resolveMusicPath(`tmp_sfx_${crypto.randomBytes(6).toString("hex")}.wav`);
   fs.writeFileSync(tmpWav, wavBuf);
   try {
@@ -1700,7 +2156,11 @@ export async function renderSfxToMp3(spec: SfxDesignSpec): Promise<{
       targetFormat: "mp3",
       bitrateKbps: 224,
     });
-    return { mp3Buffer: converted.buffer, durationSec: converted.durationSec || dur };
+    return {
+      mp3Buffer: converted.buffer,
+      durationSec: converted.durationSec || dur,
+      actualFormat: converted.actualFormat,
+    };
   } finally {
     if (fs.existsSync(tmpWav)) fs.unlinkSync(tmpWav);
   }

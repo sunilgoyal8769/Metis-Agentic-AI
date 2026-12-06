@@ -170,7 +170,23 @@ async function runDocTextAi(
   throw lastErr instanceof Error ? lastErr : new Error("AI request failed.");
 }
 
-function serializeDocForClient(meta: VaultDocumentMeta) {
+const MAX_INLINE_DOC_BYTES = 2_800_000;
+
+function serializeDocForClient(meta: VaultDocumentMeta, includeInline = true) {
+  let inlineBase64: string | undefined;
+  if (includeInline && meta.storedFileName && meta.sizeBytes <= MAX_INLINE_DOC_BYTES) {
+    try {
+      const filePath = resolveVaultFilePath(meta.storedFileName);
+      if (fs.existsSync(filePath)) {
+        const buf = fs.readFileSync(filePath);
+        if (buf.length <= MAX_INLINE_DOC_BYTES) {
+          inlineBase64 = buf.toString("base64");
+        }
+      }
+    } catch {
+      // Ignore inline read error; downloadUrl remains primary
+    }
+  }
   return {
     id: meta.id,
     name: meta.name,
@@ -189,6 +205,7 @@ function serializeDocForClient(meta: VaultDocumentMeta) {
     slideCount: meta.deckSpec?.slides.length ?? meta.validation?.metrics?.slideCount,
     sha256: meta.sha256,
     validation: meta.validation,
+    inlineBase64,
   };
 }
 
@@ -479,7 +496,7 @@ export function buildDocumentRouter(): Router {
     try {
       const data = listVaultData();
       res.json({
-        documents: data.documents.map(serializeDocForClient),
+        documents: data.documents.map((d) => serializeDocForClient(d, false)),
         folders: data.folders,
       });
     } catch (err) {

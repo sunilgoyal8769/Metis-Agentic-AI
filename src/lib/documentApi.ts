@@ -8,6 +8,25 @@ import type {
 import type { ChatMessage } from "../types/metis";
 import { apiUrl } from "./api";
 
+const docInlineCache = new Map<string, string>();
+
+function cacheDocInline(doc: unknown): void {
+  if (!doc || typeof doc !== "object") return;
+  const d = doc as Partial<DocumentItem>;
+  if (d.id && typeof d.inlineBase64 === "string" && d.inlineBase64.length > 0) {
+    docInlineCache.set(d.id, d.inlineBase64);
+  }
+}
+
+function base64ToArrayBuffer(b64: string): ArrayBuffer {
+  const binary = atob(b64);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i += 1) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return bytes.buffer;
+}
+
 async function parseJson<T>(res: Response, fallback: string): Promise<T> {
   const raw = await res.text();
   let data: Record<string, unknown> = {};
@@ -25,6 +44,8 @@ async function parseJson<T>(res: Response, fallback: string): Promise<T> {
         : `${fallback} (HTTP ${res.status})`
     );
   }
+  cacheDocInline(data.document);
+  cacheDocInline(data.generatedDocument);
   return data as T;
 }
 
@@ -417,6 +438,10 @@ export async function downloadDocumentVerified(
   doc: Pick<DocumentItem, "downloadUrl" | "name"> & Partial<Pick<DocumentItem, "format" | "mimeType">>
 ): Promise<{ ok: boolean; error?: string }> {
   try {
+    const ext = inferFormatExtension(doc);
+    let arrayBuffer: ArrayBuffer | null = null;
+    let serverContentType = "";
+
     const res = await fetch(apiUrl(doc.downloadUrl), {
       method: "GET",
       cache: "no-store",
@@ -425,30 +450,40 @@ export async function downloadDocumentVerified(
       },
     });
 
-    if (!res.ok) {
-      let errMsg = `Download failed (HTTP ${res.status}).`;
-      try {
-        const errData = await res.json();
-        if (errData?.error) errMsg = String(errData.error);
-      } catch {
-        // Ignore parse errors
+    if (res.ok) {
+      serverContentType = (res.headers.get("content-type") || "").toLowerCase();
+      if (
+        BINARY_DOCUMENT_EXTS.has(ext) &&
+        (serverContentType.includes("text/html") || serverContentType.includes("application/json"))
+      ) {
+        return {
+          ok: false,
+          error: `Server returned ${serverContentType} instead of a valid .${ext.toUpperCase()} binary.`,
+        };
       }
-      return { ok: false, error: errMsg };
+      arrayBuffer = await res.arrayBuffer();
+    } else {
+      // Fallback to verified inlineBase64 if a Vercel serverless instance rotated
+      const docIdMatch = doc.downloadUrl.match(/\/files\/([^/]+)\/download/);
+      const docId = (doc as Partial<DocumentItem>).id || (docIdMatch ? docIdMatch[1] : "");
+      const cachedB64 =
+        (doc as Partial<DocumentItem>).inlineBase64 ||
+        (docId ? docInlineCache.get(docId) : undefined);
+
+      if (cachedB64) {
+        arrayBuffer = base64ToArrayBuffer(cachedB64);
+      } else {
+        let errMsg = `Download failed (HTTP ${res.status}).`;
+        try {
+          const errData = await res.json();
+          if (errData?.error) errMsg = String(errData.error);
+        } catch {
+          // Ignore parse errors
+        }
+        return { ok: false, error: errMsg };
+      }
     }
 
-    const ext = inferFormatExtension(doc);
-    const serverContentType = (res.headers.get("content-type") || "").toLowerCase();
-    if (
-      BINARY_DOCUMENT_EXTS.has(ext) &&
-      (serverContentType.includes("text/html") || serverContentType.includes("application/json"))
-    ) {
-      return {
-        ok: false,
-        error: `Server returned ${serverContentType} instead of a valid .${ext.toUpperCase()} binary.`,
-      };
-    }
-
-    const arrayBuffer = await res.arrayBuffer();
     if (!arrayBuffer || arrayBuffer.byteLength === 0) {
       return { ok: false, error: "Downloaded file is empty (0 bytes)." };
     }
@@ -486,7 +521,7 @@ export async function downloadDocumentVerified(
     const exactMime =
       CANONICAL_MIME_BY_EXT[ext] ||
       doc.mimeType ||
-      res.headers.get("content-type") ||
+      serverContentType ||
       "application/octet-stream";
 
     const downloadName =

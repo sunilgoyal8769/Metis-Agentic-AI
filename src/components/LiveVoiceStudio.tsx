@@ -29,8 +29,10 @@ import {
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   fetchLiveVoices,
+  float32ChunksToWavBase64,
   getClientTimeZone,
   getLiveVoiceWsUrl,
+  sendLiveVoiceTurn,
   type LiveVoicePreset,
 } from "../lib/api";
 import type { MemoryCategory, MemoryItem, StudioTab } from "../types/metis";
@@ -289,11 +291,22 @@ export function LiveVoiceStudio({
 
   const isMutedRef = useRef(false);
   const isReadyRef = useRef(false);
+  const transportModeRef = useRef<"ws" | "serverless">("ws");
   const statusRef = useRef<"idle" | "connecting" | "live" | "error">("idle");
   const interactionRef = useRef<"IDLE" | "IN_PROGRESS">("IDLE");
   const micLevelRef = useRef(0);
   const liveUserTextRef = useRef("");
   const liveModelTextRef = useRef("");
+  const timelineRef = useRef<TimelineEntry[]>([]);
+  const selectedVoiceRef = useRef(selectedVoice);
+  const personaIdRef = useRef(personaId);
+  const customInstructionRef = useRef(customInstruction);
+  const enableToolsRef = useRef(enableTools);
+  const vadChunksRef = useRef<Float32Array[]>([]);
+  const vadSpeakingRef = useRef(false);
+  const vadSilenceFramesRef = useRef(0);
+  const vadSpeechFramesRef = useRef(0);
+  const serverlessBusyRef = useRef(false);
   const onAddMemoryRef = useRef(onAddMemory);
   const onCommitTurnRef = useRef(onCommitTurn);
 
@@ -308,6 +321,26 @@ export function LiveVoiceStudio({
   useEffect(() => {
     interactionRef.current = interactionState;
   }, [interactionState]);
+
+  useEffect(() => {
+    timelineRef.current = timeline;
+  }, [timeline]);
+
+  useEffect(() => {
+    selectedVoiceRef.current = selectedVoice;
+  }, [selectedVoice]);
+
+  useEffect(() => {
+    personaIdRef.current = personaId;
+  }, [personaId]);
+
+  useEffect(() => {
+    customInstructionRef.current = customInstruction;
+  }, [customInstruction]);
+
+  useEffect(() => {
+    enableToolsRef.current = enableTools;
+  }, [enableTools]);
 
   useEffect(() => {
     onAddMemoryRef.current = onAddMemory;
@@ -517,6 +550,12 @@ export function LiveVoiceStudio({
       }
 
       micLevelRef.current = 0;
+      transportModeRef.current = "ws";
+      vadChunksRef.current = [];
+      vadSpeakingRef.current = false;
+      vadSilenceFramesRef.current = 0;
+      vadSpeechFramesRef.current = 0;
+      serverlessBusyRef.current = false;
       setInteractionState("IDLE");
       setIsModelSpeaking(false);
       if (!preserveError) {
@@ -567,12 +606,181 @@ export function LiveVoiceStudio({
     };
   }, []);
 
-  // Start Live Voice Session
+  // Play decoded WAV reply through outputGainRef (feeds the 60fps acoustic orb)
+  const playWavBase64 = useCallback(async (base64Wav: string) => {
+    const ctx = outputCtxRef.current;
+    const gainNode = outputGainRef.current;
+    if (!ctx || !gainNode || !base64Wav) return;
+    if (ctx.state === "suspended") {
+      await ctx.resume().catch(() => {});
+    }
+    try {
+      const binary = atob(base64Wav);
+      const bytes = new Uint8Array(binary.length);
+      for (let i = 0; i < binary.length; i += 1) {
+        bytes[i] = binary.charCodeAt(i);
+      }
+      const audioBuffer = await ctx.decodeAudioData(bytes.buffer.slice(0));
+      const source = ctx.createBufferSource();
+      source.buffer = audioBuffer;
+      source.connect(gainNode);
+
+      const now = ctx.currentTime;
+      const startAt = Math.max(now + 0.02, nextStartTimeRef.current);
+      source.start(startAt);
+      nextStartTimeRef.current = startAt + audioBuffer.duration;
+
+      activeSourcesRef.current.add(source);
+      setIsModelSpeaking(true);
+      source.onended = () => {
+        activeSourcesRef.current.delete(source);
+        if (activeSourcesRef.current.size === 0) {
+          setIsModelSpeaking(false);
+        }
+      };
+    } catch {
+      // Ignore audio decode issues; transcript is already displayed
+    }
+  }, []);
+
+  const captureCurrentVideoFrameBase64 = useCallback((): string | undefined => {
+    const video = videoElRef.current;
+    if (!video || video.videoWidth === 0 || video.videoHeight === 0) {
+      return undefined;
+    }
+    if (!captureCanvasRef.current) {
+      captureCanvasRef.current = document.createElement("canvas");
+    }
+    const canvas = captureCanvasRef.current;
+    const scale = Math.min(1, 640 / video.videoWidth);
+    canvas.width = Math.max(1, Math.round(video.videoWidth * scale));
+    canvas.height = Math.max(1, Math.round(video.videoHeight * scale));
+    const ctx2d = canvas.getContext("2d");
+    if (!ctx2d) return undefined;
+    ctx2d.drawImage(video, 0, 0, canvas.width, canvas.height);
+    const dataUrl = canvas.toDataURL("image/jpeg", 0.72);
+    return dataUrl.split(",")[1] || undefined;
+  }, []);
+
+  const submitServerlessVoiceTurn = useCallback(
+    async (opts: { audioBase64?: string; text?: string }) => {
+      if (serverlessBusyRef.current) return;
+      serverlessBusyRef.current = true;
+      setInteractionState("IN_PROGRESS");
+      setError(null);
+      if (opts.audioBase64 && !opts.text) {
+        setLiveUserText("Listening & transcribing…");
+      }
+
+      try {
+        const recentHistory = timelineRef.current
+          .filter(
+            (e): e is Extract<TimelineEntry, { kind: "message" }> =>
+              e.kind === "message"
+          )
+          .slice(-10)
+          .map((e) => ({ role: e.role, text: e.text }));
+
+        const videoBase64 = captureCurrentVideoFrameBase64();
+        const result = await sendLiveVoiceTurn({
+          audioBase64: opts.audioBase64,
+          mimeType: "audio/wav",
+          text: opts.text,
+          videoBase64,
+          videoMimeType: videoBase64 ? "image/jpeg" : undefined,
+          history: recentHistory,
+          voiceName: selectedVoiceRef.current,
+          systemInstruction: buildSystemInstruction(
+            personaIdRef.current,
+            customInstructionRef.current
+          ),
+          enableTools: enableToolsRef.current,
+        });
+
+        setLiveUserText("");
+        const stamp = nowTimeLabel();
+        const newEntries: TimelineEntry[] = [];
+
+        if (!opts.text && result.userTranscript) {
+          newEntries.push({
+            id: crypto.randomUUID(),
+            kind: "message",
+            role: "user",
+            text: result.userTranscript,
+            timestamp: stamp,
+          });
+          onCommitTurnRef.current?.("user", result.userTranscript);
+        }
+
+        if (result.assistantText) {
+          newEntries.push({
+            id: crypto.randomUUID(),
+            kind: "message",
+            role: "model",
+            text: result.assistantText,
+            timestamp: stamp,
+          });
+          onCommitTurnRef.current?.("model", result.assistantText);
+        }
+
+        if (Array.isArray(result.toolEvents)) {
+          for (const ev of result.toolEvents) {
+            if (ev.name === "save_memory" && ev.args?.fact) {
+              const fact = String(ev.args.fact);
+              onAddMemoryRef.current("fact", fact, "agent-tool");
+              newEntries.push({
+                id: crypto.randomUUID(),
+                kind: "memory",
+                category: "fact",
+                content: fact,
+                timestamp: stamp,
+              });
+            } else if (ev.name === "handoff_to_studio" && ev.args?.studio) {
+              const rawStudio = String(ev.args.studio);
+              const prompt = String(ev.args.prompt || "");
+              if (["image", "video", "audio"].includes(rawStudio)) {
+                newEntries.push({
+                  id: crypto.randomUUID(),
+                  kind: "handoff",
+                  studio: rawStudio as "image" | "video" | "audio",
+                  title: `Open ${rawStudio} Studio`,
+                  prompt,
+                  timestamp: stamp,
+                });
+              }
+            }
+          }
+        }
+
+        if (newEntries.length > 0) {
+          setTimeline((prev) => [...prev, ...newEntries]);
+        }
+
+        if (result.audioBase64) {
+          await playWavBase64(result.audioBase64);
+        }
+      } catch (err) {
+        setLiveUserText("");
+        setError(
+          err instanceof Error
+            ? err.message
+            : "Unable to complete live voice turn."
+        );
+      } finally {
+        serverlessBusyRef.current = false;
+        setInteractionState("IDLE");
+      }
+    },
+    [buildSystemInstruction, captureCurrentVideoFrameBase64, playWavBase64]
+  );
+
+  // Start Live Voice Session (WebSocket primary with automatic Serverless HTTP Voice fallback)
   const handleStartSession = async () => {
     setError(null);
     setContextNotice(null);
     setStatus("connecting");
     setInteractionState("IDLE");
+    transportModeRef.current = "ws";
 
     try {
       const stream = await navigator.mediaDevices.getUserMedia({
@@ -607,20 +815,53 @@ export function LiveVoiceStudio({
       outputGainRef.current = gainNode;
       outputAnalyserRef.current = analyser;
 
+      const activateServerlessFallback = () => {
+        if (transportModeRef.current === "serverless" && isReadyRef.current) {
+          return;
+        }
+        if (connectTimeoutRef.current !== null) {
+          window.clearTimeout(connectTimeoutRef.current);
+          connectTimeoutRef.current = null;
+        }
+        if (wsRef.current) {
+          const oldWs = wsRef.current;
+          wsRef.current = null;
+          try {
+            oldWs.onopen = null;
+            oldWs.onmessage = null;
+            oldWs.onerror = null;
+            oldWs.onclose = null;
+            oldWs.close();
+          } catch {
+            // Ignore
+          }
+        }
+        transportModeRef.current = "serverless";
+        isReadyRef.current = true;
+        setError(null);
+        setStatus("live");
+        setContextNotice("Cloud Voice Mode active — speak naturally and pause to send");
+        window.setTimeout(() => setContextNotice(null), 5000);
+      };
+
       const ws = new WebSocket(getLiveVoiceWsUrl());
       wsRef.current = ws;
 
       connectTimeoutRef.current = window.setTimeout(() => {
         if (!isReadyRef.current && wsRef.current === ws) {
-          setError(
-            "Live Voice connection timed out. Live Voice requires a WebSocket-capable Node server with GEMINI_API_KEY configured."
-          );
-          setStatus("error");
-          cleanupSession(true);
+          activateServerlessFallback();
         }
-      }, 12000);
+      }, 4500);
 
       ws.onopen = () => {
+        if (connectTimeoutRef.current !== null) {
+          window.clearTimeout(connectTimeoutRef.current);
+          connectTimeoutRef.current = window.setTimeout(() => {
+            if (!isReadyRef.current && wsRef.current === ws) {
+              activateServerlessFallback();
+            }
+          }, 8000);
+        }
         ws.send(
           JSON.stringify({
             type: "start",
@@ -645,6 +886,7 @@ export function LiveVoiceStudio({
               window.clearTimeout(connectTimeoutRef.current);
               connectTimeoutRef.current = null;
             }
+            transportModeRef.current = "ws";
             isReadyRef.current = true;
             setStatus("live");
           } else if (msg.type === "audio" && typeof msg.audio === "string") {
@@ -723,9 +965,13 @@ export function LiveVoiceStudio({
               ]);
             }
           } else if (msg.type === "error") {
-            setError(msg.message || "Live voice session error.");
-            setStatus("error");
-            cleanupSession(true);
+            if (!isReadyRef.current) {
+              activateServerlessFallback();
+            } else {
+              setError(msg.message || "Live voice session error.");
+              setStatus("error");
+              cleanupSession(true);
+            }
           } else if (msg.type === "closed") {
             if (isReadyRef.current) {
               cleanupSession(false);
@@ -737,11 +983,9 @@ export function LiveVoiceStudio({
       };
 
       ws.onerror = () => {
-        setError(
-          "Unable to connect to the Live Voice WebSocket bridge. Ensure the server supports WebSockets."
-        );
-        setStatus("error");
-        cleanupSession(true);
+        if (!isReadyRef.current) {
+          activateServerlessFallback();
+        }
       };
 
       ws.onclose = () => {
@@ -749,15 +993,11 @@ export function LiveVoiceStudio({
         if (isReadyRef.current) {
           cleanupSession(false);
         } else if (statusRef.current === "connecting") {
-          setError(
-            "Live Voice connection closed before the session could start."
-          );
-          setStatus("error");
-          cleanupSession(true);
+          activateServerlessFallback();
         }
       };
 
-      // Wire 16kHz PCM microphone capture
+      // Wire 16kHz PCM microphone capture (supports both WS streaming & Serverless VAD capture)
       const micSource = inputCtx.createMediaStreamSource(stream);
       const processor = inputCtx.createScriptProcessor(4096, 1, 1);
       processorRef.current = processor;
@@ -767,8 +1007,6 @@ export function LiveVoiceStudio({
           micLevelRef.current = 0;
           return;
         }
-        const socket = wsRef.current;
-        if (!socket || socket.readyState !== WebSocket.OPEN) return;
 
         const inputData = e.inputBuffer.getChannelData(0);
         let sum = 0;
@@ -778,8 +1016,58 @@ export function LiveVoiceStudio({
         const rms = Math.sqrt(sum / inputData.length);
         micLevelRef.current = Math.min(1, rms * 5.2);
 
-        const base64Pcm = float32ToPcm16Base64(inputData);
-        socket.send(JSON.stringify({ audio: base64Pcm }));
+        if (transportModeRef.current === "ws") {
+          const socket = wsRef.current;
+          if (!socket || socket.readyState !== WebSocket.OPEN) return;
+          const base64Pcm = float32ToPcm16Base64(inputData);
+          socket.send(JSON.stringify({ audio: base64Pcm }));
+          return;
+        }
+
+        // Serverless Voice Activity Detection (4096 samples @ 16kHz ≈ 0.256s per frame)
+        if (serverlessBusyRef.current) return;
+
+        const SPEECH_RMS = 0.018;
+        const BARGE_IN_RMS = 0.055;
+        if (rms > SPEECH_RMS) {
+          if (activeSourcesRef.current.size > 0 && rms > BARGE_IN_RMS) {
+            stopPlaybackQueue();
+          }
+          if (!vadSpeakingRef.current && activeSourcesRef.current.size === 0) {
+            vadSpeakingRef.current = true;
+            vadChunksRef.current = [];
+            vadSpeechFramesRef.current = 0;
+            vadSilenceFramesRef.current = 0;
+          }
+          if (vadSpeakingRef.current) {
+            vadChunksRef.current.push(new Float32Array(inputData));
+            vadSpeechFramesRef.current += 1;
+            vadSilenceFramesRef.current = 0;
+          }
+        } else if (vadSpeakingRef.current) {
+          vadChunksRef.current.push(new Float32Array(inputData));
+          vadSilenceFramesRef.current += 1;
+        }
+
+        const shouldFlush =
+          vadSpeakingRef.current &&
+          ((vadSilenceFramesRef.current >= 5 && vadSpeechFramesRef.current >= 2) ||
+            vadChunksRef.current.length >= 46);
+
+        if (shouldFlush) {
+          const captured = vadChunksRef.current;
+          vadChunksRef.current = [];
+          vadSpeakingRef.current = false;
+          vadSilenceFramesRef.current = 0;
+          vadSpeechFramesRef.current = 0;
+          const wavBase64 = float32ChunksToWavBase64(
+            captured,
+            inputCtx.sampleRate || 16000
+          );
+          if (wavBase64) {
+            void submitServerlessVoiceTurn({ audioBase64: wavBase64 });
+          }
+        }
       };
 
       const silentGain = inputCtx.createGain();
@@ -801,40 +1089,50 @@ export function LiveVoiceStudio({
   // Switch persona mid-session via sendContextUpdate without disconnecting
   const handleSelectPersona = (nextPersonaId: string) => {
     setPersonaId(nextPersonaId);
-    if (
-      status === "live" &&
-      wsRef.current &&
-      wsRef.current.readyState === WebSocket.OPEN
-    ) {
-      wsRef.current.send(
-        JSON.stringify({
-          type: "context_update",
-          clientTimeZone: getClientTimeZone(),
-          systemInstruction: buildSystemInstruction(
-            nextPersonaId,
-            customInstruction
-          ),
-        })
-      );
+    if (status === "live") {
+      if (
+        transportModeRef.current === "ws" &&
+        wsRef.current &&
+        wsRef.current.readyState === WebSocket.OPEN
+      ) {
+        wsRef.current.send(
+          JSON.stringify({
+            type: "context_update",
+            clientTimeZone: getClientTimeZone(),
+            systemInstruction: buildSystemInstruction(
+              nextPersonaId,
+              customInstruction
+            ),
+          })
+        );
+      } else if (transportModeRef.current === "serverless") {
+        setContextNotice("Persona updated live");
+        window.setTimeout(() => setContextNotice(null), 2400);
+      }
     }
   };
 
   const handleApplyCustomInstructionLive = () => {
-    if (
-      status === "live" &&
-      wsRef.current &&
-      wsRef.current.readyState === WebSocket.OPEN
-    ) {
-      wsRef.current.send(
-        JSON.stringify({
-          type: "context_update",
-          clientTimeZone: getClientTimeZone(),
-          systemInstruction: buildSystemInstruction(
-            personaId,
-            customInstruction
-          ),
-        })
-      );
+    if (status === "live") {
+      if (
+        transportModeRef.current === "ws" &&
+        wsRef.current &&
+        wsRef.current.readyState === WebSocket.OPEN
+      ) {
+        wsRef.current.send(
+          JSON.stringify({
+            type: "context_update",
+            clientTimeZone: getClientTimeZone(),
+            systemInstruction: buildSystemInstruction(
+              personaId,
+              customInstruction
+            ),
+          })
+        );
+      } else if (transportModeRef.current === "serverless") {
+        setContextNotice("Custom direction applied live");
+        window.setTimeout(() => setContextNotice(null), 2400);
+      }
     }
   };
 
@@ -929,16 +1227,30 @@ export function LiveVoiceStudio({
     }
   };
 
-  // Send mid-call text prompt over Live API
+  // Send mid-call text prompt over Live API (supports WS and Serverless mode)
   const handleSendText = (e?: React.FormEvent) => {
     e?.preventDefault();
     const clean = textInput.trim();
-    if (!clean) return;
-    if (
-      status !== "live" ||
-      !wsRef.current ||
-      wsRef.current.readyState !== WebSocket.OPEN
-    ) {
+    if (!clean || status !== "live") return;
+
+    if (transportModeRef.current === "serverless") {
+      onCommitTurnRef.current?.("user", clean);
+      setTimeline((prev) => [
+        ...prev,
+        {
+          id: crypto.randomUUID(),
+          kind: "message",
+          role: "user",
+          text: clean,
+          timestamp: nowTimeLabel(),
+        },
+      ]);
+      setTextInput("");
+      void submitServerlessVoiceTurn({ text: clean });
+      return;
+    }
+
+    if (!wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) {
       return;
     }
 

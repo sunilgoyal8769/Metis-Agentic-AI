@@ -10,6 +10,8 @@ import {
   Type,
   type FunctionDeclaration,
 } from "@google/genai";
+import { buildDocumentRouter } from "../server/documentRouter.ts";
+import { buildMusicRouter } from "../server/musicRouter.ts";
 
 // ---------------------------------------------------------------------------
 // Media Synthesis & SVG Sanitization Helpers (inlined so api/index.ts has
@@ -5361,6 +5363,374 @@ STRICT MEDICAL SAFETY & RELIABILITY MANDATES:
     }
   });
 
+  // 15. Serverless Live Voice Turn (HTTP fallback when WebSockets are unavailable, e.g. Vercel)
+  router.post("/live/voice-turn", async (req, res) => {
+    try {
+      const { ai, v1betaAi } = getAiClients();
+      const {
+        audioBase64 = "",
+        mimeType = "audio/wav",
+        text = "",
+        videoBase64 = "",
+        videoMimeType = "image/jpeg",
+        history = [],
+        voiceName = "Kore",
+        systemInstruction = "",
+        enableTools = true,
+        clientTimeZone = "",
+      } = req.body ?? {};
+
+      const trimmedText = String(text || "").trim();
+      const hasAudio = typeof audioBase64 === "string" && audioBase64.trim().length > 20;
+      const hasVideo = typeof videoBase64 === "string" && videoBase64.trim().length > 20;
+
+      if (!trimmedText && !hasAudio) {
+        res.status(400).json({ error: "Provide spoken audio or a text message." });
+        return;
+      }
+
+      const safeVoice = ALLOWED_VOICES.has(String(voiceName))
+        ? String(voiceName)
+        : "Kore";
+
+      const dateTimeCtx = buildCurrentDateTimeContext(clientTimeZone);
+      const recentHistory = Array.isArray(history)
+        ? history
+            .slice(-10)
+            .map((h: { role?: string; text?: string }) =>
+              `${h.role === "assistant" || h.role === "model" ? "Metis" : "User"}: ${String(h.text || "").slice(0, 400)}`
+            )
+            .join("\n")
+        : "";
+
+      const parts: Array<Record<string, unknown>> = [];
+      if (hasAudio) {
+        parts.push({
+          inlineData: {
+            data: String(audioBase64).trim(),
+            mimeType: String(mimeType || "audio/wav"),
+          },
+        });
+      }
+      if (hasVideo) {
+        parts.push({
+          inlineData: {
+            data: String(videoBase64).trim(),
+            mimeType: String(videoMimeType || "image/jpeg"),
+          },
+        });
+      }
+
+      const turnPrompt = [
+        hasAudio
+          ? "Listen carefully to the user's attached voice clip and transcribe what they said accurately in `userTranscript`."
+          : `The user typed: "${trimmedText}" (put this verbatim in \`userTranscript\`).`,
+        trimmedText && hasAudio ? `Additional text note from user: "${trimmedText}"` : "",
+        hasVideo ? "An image frame from the user's live camera/screen is attached. Reference what is visible if relevant." : "",
+        recentHistory ? `Recent conversation context:\n${recentHistory}` : "",
+        "Respond naturally, warmly, and concisely in spoken conversational prose suitable for text-to-speech (avoid markdown bullets, raw URLs, or code fences unless specifically requested). Put your spoken answer in `assistantText`.",
+        enableTools
+          ? 'If the user explicitly asks to remember/save a personal fact, include `memoryFact` (concise note). If they ask to open/switch to a studio (chat, image, video, audio, live-translate, analyze, documents, music, medical), set `handoffStudio` and `handoffPrompt`. Otherwise leave those fields empty.'
+          : "",
+      ]
+        .filter(Boolean)
+        .join("\n\n");
+
+      parts.push({ text: turnPrompt });
+
+      const sysInst = [
+        METIS_SYSTEM_PROMPT,
+        dateTimeCtx,
+        String(systemInstruction || "").trim(),
+        "You are operating in Metis Live Voice mode. Keep replies natural, clear, accurate, and conversational (typically 1-4 sentences unless the user asks for depth).",
+      ]
+        .filter(Boolean)
+        .join("\n\n");
+
+      const liveModels = ["gemini-3.1-flash-lite", "gemini-4-hydrogen"];
+      let parsed: {
+        userTranscript?: string;
+        assistantText?: string;
+        memoryFact?: string;
+        handoffStudio?: string;
+        handoffPrompt?: string;
+      } | null = null;
+      let lastErr: unknown;
+
+      for (const model of liveModels) {
+        try {
+          const resp = await ai.models.generateContent({
+            model,
+            contents: [{ role: "user", parts }],
+            config: {
+              systemInstruction: sysInst,
+              responseMimeType: "application/json",
+              responseSchema: {
+                type: Type.OBJECT,
+                properties: {
+                  userTranscript: { type: Type.STRING },
+                  assistantText: { type: Type.STRING },
+                  memoryFact: { type: Type.STRING },
+                  handoffStudio: { type: Type.STRING },
+                  handoffPrompt: { type: Type.STRING },
+                },
+                required: ["userTranscript", "assistantText"],
+              },
+            },
+          });
+          const raw = (resp.text || "{}")
+            .trim()
+            .replace(/^```(?:json)?\s*/i, "")
+            .replace(/\s*```$/i, "");
+          parsed = JSON.parse(raw);
+          break;
+        } catch (err) {
+          lastErr = err;
+        }
+      }
+
+      if (!parsed || !parsed.assistantText) {
+        throw lastErr instanceof Error
+          ? lastErr
+          : new Error("Unable to process live voice turn.");
+      }
+
+      const userTranscript = String(parsed.userTranscript || trimmedText || "(Voice input)").trim();
+      const assistantText = String(parsed.assistantText).trim();
+
+      const toolEvents: Array<{
+        name: string;
+        args: Record<string, unknown>;
+        result: Record<string, unknown>;
+      }> = [];
+
+      if (enableTools && parsed.memoryFact && parsed.memoryFact.trim()) {
+        toolEvents.push({
+          name: "save_memory",
+          args: { fact: parsed.memoryFact.trim() },
+          result: { saved: true, fact: parsed.memoryFact.trim() },
+        });
+      }
+
+      const validStudios = new Set([
+        "chat",
+        "image",
+        "video",
+        "audio",
+        "live-translate",
+        "analyze",
+        "documents",
+        "music",
+        "medical",
+      ]);
+      if (
+        enableTools &&
+        parsed.handoffStudio &&
+        validStudios.has(parsed.handoffStudio.trim())
+      ) {
+        const target = parsed.handoffStudio.trim();
+        const promptArg = String(parsed.handoffPrompt || "").trim();
+        toolEvents.push({
+          name: "handoff_to_studio",
+          args: { studio: target, prompt: promptArg },
+          result: { queued: true, studio: target, prompt: promptArg },
+        });
+      }
+
+      // Synthesize spoken audio reply via Gemini 3.8 TTS (returns WAV base64)
+      let replyAudioBase64 = "";
+      try {
+        const ttsResp = await v1betaAi.models.generateContent({
+          model: "gemini-3.8-flash-lite-tts",
+          contents: [
+            {
+              role: "user",
+              parts: [
+                {
+                  text: assistantText.slice(0, 1400),
+                  speechMetadata: {
+                    style: "Natural, warm, clear conversational assistant voice",
+                  },
+                },
+              ],
+            },
+          ],
+          config: {
+            responseModalities: ["AUDIO"],
+            speechConfig: {
+              voiceConfig: {
+                prebuiltVoiceConfig: { voiceName: safeVoice },
+              },
+            },
+          },
+        });
+        replyAudioBase64 =
+          ttsResp.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data || "";
+      } catch {
+        // Return text transcript even if TTS is transiently throttled
+        replyAudioBase64 = "";
+      }
+
+      res.json({
+        userTranscript,
+        assistantText,
+        audioBase64: replyAudioBase64,
+        mimeType: "audio/wav",
+        toolEvents,
+      });
+    } catch (err) {
+      const formatted = formatApiError(err);
+      res.status(formatted.status).json({ error: formatted.message });
+    }
+  });
+
+  // 16. Serverless Live Translate Turn (HTTP fallback when WebSockets are unavailable, e.g. Vercel)
+  router.post("/live/translate-turn", async (req, res) => {
+    try {
+      const { ai, v1betaAi } = getAiClients();
+      const {
+        audioBase64 = "",
+        mimeType = "audio/wav",
+        text = "",
+        targetLanguageCode = "es-ES",
+        targetLanguageLabel = "",
+        echoTargetLanguage = false,
+        voiceName = "Kore",
+        glossary = "",
+      } = req.body ?? {};
+
+      const trimmedText = String(text || "").trim();
+      const hasAudio = typeof audioBase64 === "string" && audioBase64.trim().length > 20;
+      if (!trimmedText && !hasAudio) {
+        res.status(400).json({ error: "Provide spoken audio or text to translate." });
+        return;
+      }
+
+      const safeVoice = ALLOWED_VOICES.has(String(voiceName))
+        ? String(voiceName)
+        : "Kore";
+      const targetDesc = String(targetLanguageLabel || targetLanguageCode || "Spanish").trim();
+
+      const parts: Array<Record<string, unknown>> = [];
+      if (hasAudio) {
+        parts.push({
+          inlineData: {
+            data: String(audioBase64).trim(),
+            mimeType: String(mimeType || "audio/wav"),
+          },
+        });
+      }
+
+      parts.push({
+        text: [
+          `Act as a real-time simultaneous interpreter translating into ${targetDesc} (${String(targetLanguageCode)}).`,
+          hasAudio
+            ? "1. Accurately transcribe the speaker's original utterance in `sourceTranscript` (in its original language) and identify its language in `detectedLanguage`."
+            : `1. The source text is: "${trimmedText}". Put it in \`sourceTranscript\` and identify its language in \`detectedLanguage\`.`,
+          echoTargetLanguage
+            ? `2. Translate accurately into natural, fluent spoken ${targetDesc}. If the input is already in ${targetDesc}, repeat it cleanly.`
+            : `2. Translate accurately into natural, fluent spoken ${targetDesc}.`,
+          glossary && String(glossary).trim()
+            ? `Preferred domain glossary / terminology:\n${String(glossary).trim()}`
+            : "",
+          "Output ONLY JSON matching the schema. Do not add commentary inside `translatedText`.",
+        ]
+          .filter(Boolean)
+          .join("\n\n"),
+      });
+
+      const translateModels = ["gemini-3.1-flash-lite", "gemini-4-hydrogen"];
+      let parsed: {
+        sourceTranscript?: string;
+        translatedText?: string;
+        detectedLanguage?: string;
+      } | null = null;
+      let lastErr: unknown;
+
+      for (const model of translateModels) {
+        try {
+          const resp = await ai.models.generateContent({
+            model,
+            contents: [{ role: "user", parts }],
+            config: {
+              responseMimeType: "application/json",
+              responseSchema: {
+                type: Type.OBJECT,
+                properties: {
+                  sourceTranscript: { type: Type.STRING },
+                  translatedText: { type: Type.STRING },
+                  detectedLanguage: { type: Type.STRING },
+                },
+                required: ["sourceTranscript", "translatedText"],
+              },
+            },
+          });
+          const raw = (resp.text || "{}")
+            .trim()
+            .replace(/^```(?:json)?\s*/i, "")
+            .replace(/\s*```$/i, "");
+          parsed = JSON.parse(raw);
+          break;
+        } catch (err) {
+          lastErr = err;
+        }
+      }
+
+      if (!parsed || !parsed.translatedText) {
+        throw lastErr instanceof Error
+          ? lastErr
+          : new Error("Translation failed.");
+      }
+
+      const sourceTranscript = String(parsed.sourceTranscript || trimmedText).trim();
+      const translatedText = String(parsed.translatedText).trim();
+      const detectedLanguage = String(parsed.detectedLanguage || "").trim();
+
+      let replyAudioBase64 = "";
+      try {
+        const ttsResp = await v1betaAi.models.generateContent({
+          model: "gemini-3.8-flash-lite-tts",
+          contents: [
+            {
+              role: "user",
+              parts: [
+                {
+                  text: translatedText.slice(0, 1400),
+                  speechMetadata: {
+                    style: `Clear, natural native speaker pronouncing ${targetDesc} fluently`,
+                  },
+                },
+              ],
+            },
+          ],
+          config: {
+            responseModalities: ["AUDIO"],
+            speechConfig: {
+              voiceConfig: {
+                prebuiltVoiceConfig: { voiceName: safeVoice },
+              },
+            },
+          },
+        });
+        replyAudioBase64 =
+          ttsResp.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data || "";
+      } catch {
+        replyAudioBase64 = "";
+      }
+
+      res.json({
+        sourceTranscript,
+        translatedText,
+        detectedLanguage,
+        audioBase64: replyAudioBase64,
+        mimeType: "audio/wav",
+      });
+    } catch (err) {
+      const formatted = formatApiError(err);
+      res.status(formatted.status).json({ error: formatted.message });
+    }
+  });
+
   router.use((_req, res) => {
     res.status(404).json({ error: "API route not found." });
   });
@@ -5376,7 +5746,14 @@ const apiApp = express();
 apiApp.use(express.json({ limit: "60mb" }));
 apiApp.use(express.urlencoded({ extended: true, limit: "60mb" }));
 
+const documentRouter = buildDocumentRouter();
+const musicRouter = buildMusicRouter();
 const sharedRouter = buildApiRouter();
+
+apiApp.use("/api/documents", documentRouter);
+apiApp.use("/documents", documentRouter);
+apiApp.use("/api/music", musicRouter);
+apiApp.use("/music", musicRouter);
 apiApp.use("/api", sharedRouter);
 apiApp.use("/", sharedRouter);
 

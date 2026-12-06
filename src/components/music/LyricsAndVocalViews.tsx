@@ -16,6 +16,7 @@ import {
 import {
   generateLyricsApi,
   generateVocalsApi,
+  resolveTrackAudioSrc,
   uploadAudioTrackApi,
 } from "../../lib/musicApi";
 import {
@@ -458,8 +459,9 @@ export function AiVocalStudioView({
       // Optional backing track playalong
       if (backingTrackId) {
         const bg = tracks.find((t) => t.id === backingTrackId);
-        if (bg?.audioUrl) {
-          const audio = new Audio(bg.audioUrl);
+        const bgSrc = resolveTrackAudioSrc(bg);
+        if (bgSrc) {
+          const audio = new Audio(bgSrc);
           audio.volume = backingVolume;
           backingAudioRef.current = audio;
           audio.play().catch(() => {});

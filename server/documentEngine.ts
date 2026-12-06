@@ -1,5 +1,6 @@
 import crypto from "crypto";
 import fs from "fs";
+import os from "os";
 import path from "path";
 import {
   AlignmentType,
@@ -211,7 +212,21 @@ export const SUPPORTED_FORMATS = new Set<SupportedDocFormat>(
   Object.keys(FORMAT_MIME_MAP) as SupportedDocFormat[]
 );
 
-const VAULT_ROOT = path.resolve(process.cwd(), "storage", "documents");
+function resolveWritableVaultRoot(): string {
+  if (process.env.VERCEL || process.env.AWS_LAMBDA_FUNCTION_NAME) {
+    return path.join(os.tmpdir(), "metis-storage", "documents");
+  }
+  const localRoot = path.resolve(process.cwd(), "storage", "documents");
+  try {
+    fs.mkdirSync(localRoot, { recursive: true });
+    fs.accessSync(localRoot, fs.constants.W_OK);
+    return localRoot;
+  } catch {
+    return path.join(os.tmpdir(), "metis-storage", "documents");
+  }
+}
+
+const VAULT_ROOT = resolveWritableVaultRoot();
 const INDEX_FILE = path.join(VAULT_ROOT, "index.json");
 
 function ensureVaultDir(): void {

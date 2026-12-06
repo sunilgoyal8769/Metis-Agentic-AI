@@ -25,6 +25,7 @@ import {
   processAudioEditApi,
   remixAudioApi,
   renderBeatPatternApi,
+  resolveTrackAudioSrc,
   uploadAudioTrackApi,
 } from "../../lib/musicApi";
 import {
@@ -133,7 +134,8 @@ export function AudioEditorView({
 
   // Mount WaveSurfer.js when selectedTrack changes
   useEffect(() => {
-    if (!waveContainerRef.current || !selectedTrack?.audioUrl) return;
+    const resolvedSrc = resolveTrackAudioSrc(selectedTrack);
+    if (!waveContainerRef.current || !resolvedSrc) return;
     setWaveReady(false);
     setWavePlaying(false);
     setWaveCurrent(0);
@@ -161,13 +163,13 @@ export function AudioEditorView({
     ws.on("pause", () => setWavePlaying(false));
     ws.on("finish", () => setWavePlaying(false));
 
-    ws.load(selectedTrack.audioUrl).catch(() => {});
+    ws.load(resolvedSrc).catch(() => {});
 
     return () => {
       ws.destroy();
       waveSurferRef.current = null;
     };
-  }, [selectedTrack?.id, selectedTrack?.audioUrl]);
+  }, [selectedTrack?.id, selectedTrack?.audioUrl, selectedTrack?.audioDataUrl]);
 
   const handleUploadFiles = async (fileList: FileList | null) => {
     if (!fileList || fileList.length === 0) return;

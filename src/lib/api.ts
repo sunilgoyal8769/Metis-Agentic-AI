@@ -855,3 +855,121 @@ export function getLiveVoiceWsUrl(): string {
   const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
   return `${protocol}//${window.location.host}/ws/live-voice`;
 }
+
+export function float32ChunksToWavBase64(
+  chunks: Float32Array[],
+  sampleRate = 16000
+): string {
+  let totalSamples = 0;
+  for (const c of chunks) totalSamples += c.length;
+  if (totalSamples === 0) return "";
+
+  const dataByteLength = totalSamples * 2;
+  const buffer = new ArrayBuffer(44 + dataByteLength);
+  const view = new DataView(buffer);
+
+  const writeStr = (offset: number, str: string) => {
+    for (let i = 0; i < str.length; i += 1) {
+      view.setUint8(offset + i, str.charCodeAt(i));
+    }
+  };
+
+  writeStr(0, "RIFF");
+  view.setUint32(4, 36 + dataByteLength, true);
+  writeStr(8, "WAVE");
+  writeStr(12, "fmt ");
+  view.setUint32(16, 16, true); // PCM chunk size
+  view.setUint16(20, 1, true); // PCM format
+  view.setUint16(22, 1, true); // Mono
+  view.setUint32(24, sampleRate, true);
+  view.setUint32(28, sampleRate * 2, true); // Byte rate
+  view.setUint16(32, 2, true); // Block align
+  view.setUint16(34, 16, true); // Bits per sample
+  writeStr(36, "data");
+  view.setUint32(40, dataByteLength, true);
+
+  let offset = 44;
+  for (const chunk of chunks) {
+    for (let i = 0; i < chunk.length; i += 1) {
+      const clamped = Math.max(-1, Math.min(1, chunk[i]));
+      const int16 = clamped < 0 ? clamped * 0x8000 : clamped * 0x7fff;
+      view.setInt16(offset, int16, true);
+      offset += 2;
+    }
+  }
+
+  const bytes = new Uint8Array(buffer);
+  let binary = "";
+  const blockSize = 0x8000;
+  for (let i = 0; i < bytes.length; i += blockSize) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + blockSize));
+  }
+  return btoa(binary);
+}
+
+export interface LiveVoiceTurnResponse {
+  userTranscript: string;
+  assistantText: string;
+  audioBase64: string;
+  mimeType: string;
+  toolEvents?: Array<{
+    name: string;
+    args: Record<string, unknown>;
+    result: Record<string, unknown>;
+  }>;
+}
+
+export async function sendLiveVoiceTurn(payload: {
+  audioBase64?: string;
+  mimeType?: string;
+  text?: string;
+  videoBase64?: string;
+  videoMimeType?: string;
+  history?: Array<{ role: "user" | "model"; text: string }>;
+  voiceName?: string;
+  systemInstruction?: string;
+  enableTools?: boolean;
+}): Promise<LiveVoiceTurnResponse> {
+  const res = await fetch(apiUrl("/api/live/voice-turn"), {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      ...payload,
+      clientTimeZone: getClientTimeZone(),
+    }),
+  });
+  return parseJsonResponse<LiveVoiceTurnResponse>(
+    res,
+    "Live voice turn failed."
+  );
+}
+
+export interface LiveTranslateTurnResponse {
+  sourceTranscript: string;
+  translatedText: string;
+  detectedLanguage?: string;
+  audioBase64: string;
+  mimeType: string;
+}
+
+export async function sendLiveTranslateTurn(payload: {
+  audioBase64?: string;
+  mimeType?: string;
+  text?: string;
+  targetLanguageCode: string;
+  targetLanguageLabel?: string;
+  echoTargetLanguage?: boolean;
+  voiceName?: string;
+  glossary?: string;
+}): Promise<LiveTranslateTurnResponse> {
+  const res = await fetch(apiUrl("/api/live/translate-turn"), {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  return parseJsonResponse<LiveTranslateTurnResponse>(
+    res,
+    "Live translation turn failed."
+  );
+}
+

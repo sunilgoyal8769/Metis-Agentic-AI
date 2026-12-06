@@ -17,7 +17,7 @@ import {
   Sparkles,
 } from "lucide-react";
 import { auth, signInWithGoogle, signOutMedicalAccount } from "../../lib/firebase";
-import { fetchMusicLibrary } from "../../lib/musicApi";
+import { fetchMusicLibrary, resolveTrackAudioSrc } from "../../lib/musicApi";
 import {
   ensureMusicWorkspaceRoot,
   syncMusicFolderToCloud,
@@ -192,7 +192,8 @@ export default function MusicStudioModule() {
   const handlePlayTrack = useCallback(
     (track: MusicTrackItem) => {
       const el = audioRef.current;
-      if (!el || !track.audioUrl) return;
+      const src = resolveTrackAudioSrc(track);
+      if (!el || !src) return;
       if (activeTrack?.id === track.id) {
         if (isPlaying) {
           el.pause();
@@ -204,7 +205,7 @@ export default function MusicStudioModule() {
       setActiveTrack(track);
       setCurrentTime(0);
       setDuration(track.durationSec || 0);
-      el.src = track.audioUrl;
+      el.src = src;
       el.volume = muted ? 0 : volume;
       el.play().catch(() => {});
     },

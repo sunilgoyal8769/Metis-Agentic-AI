@@ -14,6 +14,7 @@ import {
   deleteMusicTrack,
   duplicateMusicTrack,
   getMusicTrack,
+  isFfmpegAvailable,
   isValidMusicId,
   listMusicVault,
   mixMultitrackAudio,
@@ -157,7 +158,41 @@ async function runMusicTextAi(
   throw lastErr instanceof Error ? lastErr : new Error("AI music request failed.");
 }
 
-function serializeTrack(meta: MusicTrackMeta) {
+const MAX_INLINE_AUDIO_BYTES = 3_500_000;
+
+function serializeTrack(meta: MusicTrackMeta, includeInline = true) {
+  let audioDataUrl: string | undefined;
+  let midiDataUrl: string | undefined;
+
+  if (includeInline && meta.storedFileName && meta.sizeBytes <= MAX_INLINE_AUDIO_BYTES) {
+    try {
+      const audioPath = resolveMusicPath(meta.storedFileName);
+      if (fs.existsSync(audioPath)) {
+        const buf = fs.readFileSync(audioPath);
+        if (buf.length <= MAX_INLINE_AUDIO_BYTES) {
+          const mime = meta.mimeType || AUDIO_MIME_MAP[meta.format] || "audio/wav";
+          audioDataUrl = `data:${mime};base64,${buf.toString("base64")}`;
+        }
+      }
+    } catch {
+      // Ignore inline read errors; audioUrl remains available
+    }
+  }
+
+  if (includeInline && meta.midiFileName) {
+    try {
+      const midiPath = resolveMusicPath(meta.midiFileName);
+      if (fs.existsSync(midiPath)) {
+        const midiBuf = fs.readFileSync(midiPath);
+        if (midiBuf.length <= 512_000) {
+          midiDataUrl = `data:audio/midi;base64,${midiBuf.toString("base64")}`;
+        }
+      }
+    } catch {
+      // Ignore inline midi read errors
+    }
+  }
+
   return {
     id: meta.id,
     title: meta.title,
@@ -179,8 +214,10 @@ function serializeTrack(meta: MusicTrackMeta) {
     parentTrackId: meta.parentTrackId,
     hasMidi: Boolean(meta.midiFileName),
     audioUrl: meta.storedFileName ? `/api/music/tracks/${meta.id}/audio` : "",
+    audioDataUrl,
     downloadUrl: `/api/music/tracks/${meta.id}/download`,
     midiUrl: meta.midiFileName ? `/api/music/tracks/${meta.id}/download?format=mid` : undefined,
+    midiDataUrl,
     createdAt: meta.createdAt,
     updatedAt: meta.updatedAt,
     history: meta.history || [],
@@ -446,7 +483,7 @@ export function buildMusicRouter(): express.Router {
       const vault = listMusicVault();
       res.json({
         folders: vault.folders,
-        tracks: vault.tracks.map(serializeTrack),
+        tracks: vault.tracks.map((t) => serializeTrack(t, false)),
       });
     } catch (err) {
       res.status(500).json({ error: err instanceof Error ? err.message : "Unable to load music library." });
@@ -510,7 +547,7 @@ export function buildMusicRouter(): express.Router {
         });
         buffer = converted.buffer;
         durationSec = converted.durationSec;
-        finalFormat = "mp3";
+        finalFormat = converted.actualFormat;
       }
 
       const meta = saveAudioToVault({
@@ -606,6 +643,13 @@ export function buildMusicRouter(): express.Router {
       }
 
       if (requestedFmt === "mp4") {
+        if (!isFfmpegAvailable()) {
+          res.status(501).json({
+            error:
+              "MP4 video visualizer rendering requires FFmpeg, which is unavailable in serverless hosting. Download the audio in WAV/MP3 or MIDI instead.",
+          });
+          return;
+        }
         const rendered = await renderVisualizerMp4({ inputPath: srcPath, style: visStyle });
         const fname = sanitizeAudioFileName(`${meta.title}_Visualizer`, "mp4");
         res.setHeader("Content-Type", "video/mp4");
@@ -639,8 +683,9 @@ export function buildMusicRouter(): express.Router {
         bitrateKbps: bitrate,
         sampleRate,
       });
-      const fname = sanitizeAudioFileName(meta.title, requestedFmt);
-      res.setHeader("Content-Type", AUDIO_MIME_MAP[requestedFmt]);
+      const outFmt = converted.actualFormat;
+      const fname = sanitizeAudioFileName(meta.title, outFmt);
+      res.setHeader("Content-Type", AUDIO_MIME_MAP[outFmt]);
       res.setHeader("Content-Disposition", `attachment; filename="${fname}"`);
       res.setHeader("X-Content-Type-Options", "nosniff");
       res.send(converted.buffer);
@@ -834,7 +879,7 @@ export function buildMusicRouter(): express.Router {
           buffer: rendered.mp3Buffer,
           midiBuffer: rendered.midiBuffer,
           title: spec.title,
-          format: "mp3",
+          format: rendered.actualFormat,
           durationSec: rendered.durationSec,
           genre: spec.genre,
           mood: spec.mood,
@@ -995,7 +1040,7 @@ export function buildMusicRouter(): express.Router {
       const meta = saveAudioToVault({
         buffer: processed.buffer,
         title,
-        format: "mp3",
+        format: processed.actualFormat,
         durationSec: processed.durationSec,
         genre: singingStyle,
         mood: emotion,
@@ -1060,7 +1105,7 @@ export function buildMusicRouter(): express.Router {
         buffer: rendered.mp3Buffer,
         midiBuffer: rendered.midiBuffer,
         title: spec.title,
-        format: "mp3",
+        format: rendered.actualFormat,
         durationSec: rendered.durationSec,
         genre: spec.genre,
         mood: spec.mood,
@@ -1089,7 +1134,7 @@ export function buildMusicRouter(): express.Router {
         buffer: rendered.mp3Buffer,
         midiBuffer: rendered.midiBuffer,
         title: spec.title,
-        format: "mp3",
+        format: rendered.actualFormat,
         durationSec: rendered.durationSec,
         genre: spec.genre,
         mood: spec.mood,
@@ -1145,7 +1190,7 @@ export function buildMusicRouter(): express.Router {
         buffer: rendered.mp3Buffer,
         midiBuffer: rendered.midiBuffer,
         title: spec.title,
-        format: "mp3",
+        format: rendered.actualFormat,
         durationSec: rendered.durationSec,
         genre: `${instrument} Stem`,
         mood: spec.mood,
@@ -1211,7 +1256,7 @@ export function buildMusicRouter(): express.Router {
         buffer: rendered.mp3Buffer,
         midiBuffer: rendered.midiBuffer,
         title: pattern.title,
-        format: "mp3",
+        format: rendered.actualFormat,
         durationSec: rendered.durationSec,
         genre,
         mood,
@@ -1244,7 +1289,7 @@ export function buildMusicRouter(): express.Router {
         buffer: rendered.mp3Buffer,
         midiBuffer: rendered.midiBuffer,
         title: pattern.title || `Custom ${pattern.genre || "Studio"} Beat`,
-        format: "mp3",
+        format: rendered.actualFormat,
         durationSec: rendered.durationSec,
         genre: pattern.genre || "Beat",
         mood: "Custom Groove",
@@ -1311,7 +1356,7 @@ export function buildMusicRouter(): express.Router {
       const meta = saveAudioToVault({
         buffer: rendered.mp3Buffer,
         title: spec.title,
-        format: "mp3",
+        format: rendered.actualFormat,
         durationSec: rendered.durationSec,
         genre: "Sound Effects",
         mood: atmosphere,
@@ -1374,7 +1419,7 @@ export function buildMusicRouter(): express.Router {
       const saved = saveAudioToVault({
         buffer: result.buffer,
         title: String(b.title || `${baseTitle} (Edited)`).trim(),
-        format: outputFormat,
+        format: result.actualFormat,
         durationSec: result.durationSec,
         genre: "Edited Audio",
         mood: "Processed",
@@ -1440,7 +1485,7 @@ export function buildMusicRouter(): express.Router {
       const saved = saveAudioToVault({
         buffer: mixed.buffer,
         title: String(b.title || (mode === "concat" ? "Merged Track" : "Multitrack Mixdown")).trim(),
-        format: outputFormat,
+        format: mixed.actualFormat,
         durationSec: mixed.durationSec,
         genre: "Multitrack Mix",
         mood: "Produced",
@@ -1506,7 +1551,7 @@ export function buildMusicRouter(): express.Router {
       const saved = saveAudioToVault({
         buffer: mastered.buffer,
         title: `${baseTitle} (${profile.charAt(0).toUpperCase() + profile.slice(1)} Master)`,
-        format: outputFormat,
+        format: mastered.actualFormat,
         durationSec: mastered.durationSec,
         genre: "Mastered",
         mood: profile,
@@ -1544,14 +1589,19 @@ export function buildMusicRouter(): express.Router {
         const safeFmt: SupportedAudioFormat = ["mp3", "wav", "flac", "ogg", "m4a"].includes(origExt)
           ? (origExt as SupportedAudioFormat)
           : "mp3";
-        const origBuf =
-          safeFmt === origExt
-            ? fs.readFileSync(req.file.path)
-            : (await convertAudioBuffer({ inputPath: req.file.path, targetFormat: "mp3" })).buffer;
+        let origBuf: Buffer;
+        let finalOrigFmt: SupportedAudioFormat = safeFmt;
+        if (safeFmt === origExt) {
+          origBuf = fs.readFileSync(req.file.path);
+        } else {
+          const conv = await convertAudioBuffer({ inputPath: req.file.path, targetFormat: "mp3" });
+          origBuf = conv.buffer;
+          finalOrigFmt = conv.actualFormat;
+        }
         originalTrack = saveAudioToVault({
           buffer: origBuf,
           title: `${req.file.originalname.replace(/\.[^.]+$/, "")} (Original)`,
-          format: safeFmt,
+          format: finalOrigFmt,
           durationSec: origDur,
           genre: "Original Upload",
           mood: "Preserved",
@@ -1597,7 +1647,7 @@ export function buildMusicRouter(): express.Router {
       const savedRemix = saveAudioToVault({
         buffer: remixed.buffer,
         title: `${originalTrack.title.replace(/\s*\(Original\)$/i, "")} (${mode === "genre_layer" ? `${targetGenre} Remix` : mode.replace("_", " ")})`,
-        format: "mp3",
+        format: remixed.actualFormat,
         durationSec: remixed.durationSec,
         genre: targetGenre,
         mood: "Remixed",
@@ -1690,7 +1740,7 @@ export function buildMusicRouter(): express.Router {
           buffer: rendered.mp3Buffer,
           midiBuffer: rendered.midiBuffer,
           title: spec.title,
-          format: "mp3",
+          format: rendered.actualFormat,
           durationSec: rendered.durationSec,
           genre: spec.genre,
           mood: spec.mood,
@@ -1735,7 +1785,7 @@ export function buildMusicRouter(): express.Router {
           buffer: rendered.mp3Buffer,
           midiBuffer: rendered.midiBuffer,
           title: pattern.title,
-          format: "mp3",
+          format: rendered.actualFormat,
           durationSec: rendered.durationSec,
           genre: pattern.genre,
           mood: plan.mood || "Energetic",
@@ -1762,7 +1812,7 @@ export function buildMusicRouter(): express.Router {
         const saved = saveAudioToVault({
           buffer: mastered.buffer,
           title: `${activeTrack.title} (${profile} Master)`,
-          format: "mp3",
+          format: mastered.actualFormat,
           durationSec: mastered.durationSec,
           genre: activeTrack.genre,
           mood: profile,
@@ -1800,7 +1850,7 @@ export function buildMusicRouter(): express.Router {
         const saved = saveAudioToVault({
           buffer: rendered.mp3Buffer,
           title: spec.title,
-          format: "mp3",
+          format: rendered.actualFormat,
           durationSec: rendered.durationSec,
           genre: "Sound Effects",
           mood: "Atmospheric",

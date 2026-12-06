@@ -116,8 +116,10 @@ export interface MusicTrackItem {
   parentTrackId?: string;
   hasMidi: boolean;
   audioUrl: string;
+  audioDataUrl?: string;
   downloadUrl: string;
   midiUrl?: string;
+  midiDataUrl?: string;
   createdAt: string;
   updatedAt: string;
   history: MusicTrackHistoryEntry[];

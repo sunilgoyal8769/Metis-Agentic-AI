@@ -12,6 +12,47 @@ import type {
 } from "../types/medical";
 import { apiUrl, getClientTimeZone } from "./api";
 
+async function compressImageForUpload(
+  file: File,
+  maxDim = 1280,
+  quality = 0.82
+): Promise<File> {
+  if (!file.type.startsWith("image/") || file.size <= 750 * 1024) {
+    return file;
+  }
+  try {
+    const dataUrl = await new Promise<string>((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(String(reader.result || ""));
+      reader.onerror = () => reject(new Error("Read failed"));
+      reader.readAsDataURL(file);
+    });
+    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+      const el = new Image();
+      el.onload = () => resolve(el);
+      el.onerror = () => reject(new Error("Decode failed"));
+      el.src = dataUrl;
+    });
+    const scale = Math.min(1, maxDim / Math.max(img.width || 1, img.height || 1));
+    const width = Math.max(1, Math.round(img.width * scale));
+    const height = Math.max(1, Math.round(img.height * scale));
+    const canvas = document.createElement("canvas");
+    canvas.width = width;
+    canvas.height = height;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return file;
+    ctx.drawImage(img, 0, 0, width, height);
+    const blob = await new Promise<Blob | null>((resolve) =>
+      canvas.toBlob((b) => resolve(b), "image/jpeg", quality)
+    );
+    if (!blob || blob.size >= file.size) return file;
+    const baseName = file.name.replace(/\.[^.]+$/, "") || "medical_image";
+    return new File([blob], `${baseName}.jpg`, { type: "image/jpeg" });
+  } catch {
+    return file;
+  }
+}
+
 async function parseMedicalResponse<T>(
   res: Response,
   fallback: string
@@ -58,7 +99,8 @@ export async function analyzeMedicalSymptoms(payload: {
   form.append("clientTimeZone", getClientTimeZone());
   if (payload.photos) {
     for (const p of payload.photos.slice(0, 4)) {
-      form.append("photos", p);
+      const optimized = await compressImageForUpload(p, 1100, 0.78);
+      form.append("photos", optimized);
     }
   }
   const res = await fetch(apiUrl("/api/medical/symptoms"), {
@@ -80,7 +122,8 @@ export async function analyzeMedicalImage(payload: {
   profileSummary: string;
 }): Promise<MedicalImageAnalysisResult> {
   const form = new FormData();
-  form.append("image", payload.image);
+  const optimized = await compressImageForUpload(payload.image, 1280, 0.82);
+  form.append("image", optimized);
   form.append("imageType", payload.imageType);
   form.append("bodyLocation", payload.bodyLocation);
   form.append("duration", payload.duration);
@@ -106,7 +149,8 @@ export async function analyzeMedicalVideoFrames(payload: {
 }): Promise<MedicalVideoAnalysisResult> {
   const form = new FormData();
   for (const frame of payload.frames.slice(0, 8)) {
-    form.append("frames", frame);
+    const optimized = await compressImageForUpload(frame, 800, 0.72);
+    form.append("frames", optimized);
   }
   form.append("focusArea", payload.focusArea);
   form.append("notes", payload.notes);
@@ -135,7 +179,10 @@ export async function analyzeMedicalReportDocument(payload: {
   notes?: string;
 }): Promise<LabReportAnalysisResult> {
   const form = new FormData();
-  if (payload.document) form.append("document", payload.document);
+  if (payload.document) {
+    const optimized = await compressImageForUpload(payload.document, 1400, 0.84);
+    form.append("document", optimized);
+  }
   if (payload.pastedText) form.append("pastedText", payload.pastedText);
   form.append("reportCategory", payload.reportCategory);
   if (payload.age) form.append("age", payload.age);

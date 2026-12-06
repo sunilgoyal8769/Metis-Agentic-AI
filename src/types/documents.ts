@@ -96,6 +96,7 @@ export interface DocumentItem {
   slideCount?: number;
   sha256?: string;
   validation?: DocumentValidationSummary;
+  inlineBase64?: string;
 }
 
 export interface DocumentFolderItem {

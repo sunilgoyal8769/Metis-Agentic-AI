@@ -6,6 +6,55 @@ import type {
   MusicTrackItem,
   SupportedAudioFormat,
 } from "../types/music";
+import { apiUrl } from "./api";
+
+const trackInlineCache = new Map<
+  string,
+  { audioDataUrl?: string; midiDataUrl?: string; format?: SupportedAudioFormat }
+>();
+
+function cacheTrackInline(track: unknown): void {
+  if (!track || typeof track !== "object") return;
+  const t = track as Partial<MusicTrackItem>;
+  if (!t.id) return;
+  if (t.audioDataUrl || t.midiDataUrl) {
+    trackInlineCache.set(t.id, {
+      audioDataUrl: t.audioDataUrl || trackInlineCache.get(t.id)?.audioDataUrl,
+      midiDataUrl: t.midiDataUrl || trackInlineCache.get(t.id)?.midiDataUrl,
+      format: t.format || trackInlineCache.get(t.id)?.format,
+    });
+  }
+}
+
+export function resolveTrackAudioSrc(
+  track: Pick<MusicTrackItem, "id" | "audioUrl" | "audioDataUrl"> | null | undefined
+): string {
+  if (!track) return "";
+  const inline = track.audioDataUrl || trackInlineCache.get(track.id)?.audioDataUrl;
+  if (inline) return inline;
+  return track.audioUrl ? apiUrl(track.audioUrl) : "";
+}
+
+function getCachedTrackFile(trackId?: string, title?: string): File | null {
+  if (!trackId) return null;
+  const cached = trackInlineCache.get(trackId);
+  if (!cached?.audioDataUrl) return null;
+  try {
+    const match = cached.audioDataUrl.match(/^data:([^;]+);base64,(.+)$/);
+    if (!match) return null;
+    const mime = match[1];
+    const b64 = match[2];
+    const binary = atob(b64);
+    if (binary.length > 3_800_000) return null; // keep under Vercel 4.5MB payload limit
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+    const ext = cached.format || (mime.includes("wav") ? "wav" : "mp3");
+    const safeName = (title || `track_${trackId}`).replace(/[^a-zA-Z0-9 _()-]/g, "").trim() || "track";
+    return new File([bytes], `${safeName}.${ext}`, { type: mime });
+  } catch {
+    return null;
+  }
+}
 
 export class MusicApiError extends Error {
   status: number;
@@ -43,6 +92,13 @@ async function parseJson<T>(res: Response): Promise<T> {
       }
     );
   }
+  cacheTrackInline(data.track);
+  cacheTrackInline(data.originalTrack);
+  cacheTrackInline(data.remixTrack);
+  cacheTrackInline(data.generatedTrack);
+  if (Array.isArray(data.tracks)) {
+    for (const item of data.tracks) cacheTrackInline(item);
+  }
   return data as T;
 }
 
@@ -50,7 +106,7 @@ export async function fetchMusicLibrary(): Promise<{
   folders: MusicFolderItem[];
   tracks: MusicTrackItem[];
 }> {
-  const res = await fetch("/api/music/library");
+  const res = await fetch(apiUrl("/api/music/library"));
   return parseJson(res);
 }
 
@@ -58,7 +114,7 @@ export async function createMusicFolderApi(
   name: string,
   color = "#1D4ED8"
 ): Promise<{ folder: MusicFolderItem }> {
-  const res = await fetch("/api/music/folders", {
+  const res = await fetch(apiUrl("/api/music/folders"), {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ name, color }),
@@ -67,7 +123,7 @@ export async function createMusicFolderApi(
 }
 
 export async function deleteMusicFolderApi(folderId: string): Promise<{ deleted: boolean }> {
-  const res = await fetch(`/api/music/folders/${encodeURIComponent(folderId)}`, {
+  const res = await fetch(apiUrl(`/api/music/folders/${encodeURIComponent(folderId)}`), {
     method: "DELETE",
   });
   return parseJson(res);
@@ -91,7 +147,7 @@ export async function uploadAudioTrackApi(params: {
   if (params.genre) fd.append("genre", params.genre);
   if (params.bpm) fd.append("bpm", String(params.bpm));
   if (params.notes) fd.append("notes", params.notes);
-  const res = await fetch("/api/music/upload", { method: "POST", body: fd });
+  const res = await fetch(apiUrl("/api/music/upload"), { method: "POST", body: fd });
   return parseJson(res);
 }
 
@@ -107,7 +163,7 @@ export async function updateMusicTrackApi(
     historyNote?: string;
   }
 ): Promise<{ track: MusicTrackItem }> {
-  const res = await fetch(`/api/music/tracks/${encodeURIComponent(trackId)}`, {
+  const res = await fetch(apiUrl(`/api/music/tracks/${encodeURIComponent(trackId)}`), {
     method: "PATCH",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(patch),
@@ -118,14 +174,14 @@ export async function updateMusicTrackApi(
 export async function duplicateMusicTrackApi(
   trackId: string
 ): Promise<{ track: MusicTrackItem }> {
-  const res = await fetch(`/api/music/tracks/${encodeURIComponent(trackId)}/duplicate`, {
+  const res = await fetch(apiUrl(`/api/music/tracks/${encodeURIComponent(trackId)}/duplicate`), {
     method: "POST",
   });
   return parseJson(res);
 }
 
 export async function deleteMusicTrackApi(trackId: string): Promise<{ deleted: boolean }> {
-  const res = await fetch(`/api/music/tracks/${encodeURIComponent(trackId)}`, {
+  const res = await fetch(apiUrl(`/api/music/tracks/${encodeURIComponent(trackId)}`), {
     method: "DELETE",
   });
   return parseJson(res);
@@ -158,11 +214,11 @@ export async function generateMusicApi(params: {
       if (k === "coverImage" || v === undefined || v === null) continue;
       fd.append(k, String(v));
     }
-    const res = await fetch("/api/music/generate", { method: "POST", body: fd });
+    const res = await fetch(apiUrl("/api/music/generate"), { method: "POST", body: fd });
     return parseJson(res);
   }
   const { coverImage: _unused, ...body } = params;
-  const res = await fetch("/api/music/generate", {
+  const res = await fetch(apiUrl("/api/music/generate"), {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(body),
@@ -180,7 +236,7 @@ export async function generateLyricsApi(params: {
   mood: string;
   instruction?: string;
 }): Promise<{ title: string; lyrics: string; language: string; style: string }> {
-  const res = await fetch("/api/music/lyrics", {
+  const res = await fetch(apiUrl("/api/music/lyrics"), {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(params),
@@ -206,7 +262,7 @@ export async function generateVocalsApi(params: {
   bpm?: number;
   musicalKey?: string;
 }): Promise<{ track: MusicTrackItem }> {
-  const res = await fetch("/api/music/vocals", {
+  const res = await fetch(apiUrl("/api/music/vocals"), {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(params),
@@ -228,7 +284,7 @@ export async function composeMusicApi(params: {
   existingSpec?: CompositionSpec;
   structureInstruction?: string;
 }): Promise<{ track: MusicTrackItem; compositionSpec: CompositionSpec }> {
-  const res = await fetch("/api/music/compose", {
+  const res = await fetch(apiUrl("/api/music/compose"), {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(params),
@@ -239,7 +295,7 @@ export async function composeMusicApi(params: {
 export async function renderCompositionApi(
   compositionSpec: CompositionSpec
 ): Promise<{ track: MusicTrackItem; compositionSpec: CompositionSpec }> {
-  const res = await fetch("/api/music/compose/render", {
+  const res = await fetch(apiUrl("/api/music/compose/render"), {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ compositionSpec }),
@@ -254,7 +310,7 @@ export async function generateInstrumentStemApi(params: {
   scale: string;
   bpm: number;
 }): Promise<{ track: MusicTrackItem; compositionSpec: CompositionSpec }> {
-  const res = await fetch("/api/music/instrument", {
+  const res = await fetch(apiUrl("/api/music/instrument"), {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(params),
@@ -268,7 +324,7 @@ export async function generateBeatApi(params: {
   mood: string;
   prompt: string;
 }): Promise<{ track: MusicTrackItem; beatPattern: BeatPatternSpec }> {
-  const res = await fetch("/api/music/beat", {
+  const res = await fetch(apiUrl("/api/music/beat"), {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(params),
@@ -280,7 +336,7 @@ export async function renderBeatPatternApi(
   beatPattern: BeatPatternSpec,
   loops = 4
 ): Promise<{ track: MusicTrackItem; beatPattern: BeatPatternSpec }> {
-  const res = await fetch("/api/music/beat/render", {
+  const res = await fetch(apiUrl("/api/music/beat/render"), {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ beatPattern, loops }),
@@ -294,7 +350,7 @@ export async function generateSfxApi(params: {
   intensity: number;
   atmosphere: string;
 }): Promise<{ track: MusicTrackItem; sfxSpec: Record<string, unknown> }> {
-  const res = await fetch("/api/music/sfx", {
+  const res = await fetch(apiUrl("/api/music/sfx"), {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(params),
@@ -318,17 +374,18 @@ export async function processAudioEditApi(params: {
   loopCount: number;
   outputFormat: "mp3" | "wav" | "flac" | "ogg";
 }): Promise<{ track: MusicTrackItem; summary: string }> {
-  if (params.file) {
+  const uploadFile = params.file || getCachedTrackFile(params.trackId, params.title);
+  if (uploadFile) {
     const fd = new FormData();
-    fd.append("file", params.file, params.file.name);
+    fd.append("file", uploadFile, uploadFile.name);
     for (const [k, v] of Object.entries(params)) {
       if (k === "file" || v === undefined) continue;
       fd.append(k, String(v));
     }
-    const res = await fetch("/api/music/editor/process", { method: "POST", body: fd });
+    const res = await fetch(apiUrl("/api/music/editor/process"), { method: "POST", body: fd });
     return parseJson(res);
   }
-  const res = await fetch("/api/music/editor/process", {
+  const res = await fetch(apiUrl("/api/music/editor/process"), {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(params),
@@ -348,7 +405,7 @@ export async function mixMultitrackApi(params: {
     trimEndSec?: number;
   }>;
 }): Promise<{ track: MusicTrackItem }> {
-  const res = await fetch("/api/music/editor/mix", {
+  const res = await fetch(apiUrl("/api/music/editor/mix"), {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(params),
@@ -372,17 +429,18 @@ export async function masterAudioApi(params: {
   limiter: boolean;
   outputFormat: "mp3" | "wav";
 }): Promise<{ track: MusicTrackItem; chainSummary: string }> {
-  if (params.file) {
+  const uploadFile = params.file || getCachedTrackFile(params.trackId);
+  if (uploadFile) {
     const fd = new FormData();
-    fd.append("file", params.file, params.file.name);
+    fd.append("file", uploadFile, uploadFile.name);
     for (const [k, v] of Object.entries(params)) {
       if (k === "file" || v === undefined) continue;
       fd.append(k, String(v));
     }
-    const res = await fetch("/api/music/master", { method: "POST", body: fd });
+    const res = await fetch(apiUrl("/api/music/master"), { method: "POST", body: fd });
     return parseJson(res);
   }
-  const res = await fetch("/api/music/master", {
+  const res = await fetch(apiUrl("/api/music/master"), {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(params),
@@ -403,17 +461,18 @@ export async function remixAudioApi(params: {
   remixTrack: MusicTrackItem;
   summary: string;
 }> {
-  if (params.file) {
+  const uploadFile = params.file || getCachedTrackFile(params.trackId);
+  if (uploadFile) {
     const fd = new FormData();
-    fd.append("file", params.file, params.file.name);
+    fd.append("file", uploadFile, uploadFile.name);
     for (const [k, v] of Object.entries(params)) {
       if (k === "file" || v === undefined) continue;
       fd.append(k, String(v));
     }
-    const res = await fetch("/api/music/remix", { method: "POST", body: fd });
+    const res = await fetch(apiUrl("/api/music/remix"), { method: "POST", body: fd });
     return parseJson(res);
   }
-  const res = await fetch("/api/music/remix", {
+  const res = await fetch(apiUrl("/api/music/remix"), {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(params),
@@ -430,7 +489,7 @@ export async function sendMusicAssistantApi(params: {
   generatedTrack?: MusicTrackItem;
   generatedLyrics?: string;
 }> {
-  const res = await fetch("/api/music/assistant", {
+  const res = await fetch(apiUrl("/api/music/assistant"), {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(params),
@@ -451,7 +510,7 @@ export function buildTrackDownloadUrl(
   if (options?.bitrate) params.set("bitrate", String(options.bitrate));
   if (options?.sampleRate) params.set("sampleRate", String(options.sampleRate));
   if (options?.visStyle) params.set("visStyle", options.visStyle);
-  return `/api/music/tracks/${encodeURIComponent(trackId)}/download?${params.toString()}`;
+  return apiUrl(`/api/music/tracks/${encodeURIComponent(trackId)}/download?${params.toString()}`);
 }
 
 export async function triggerTrackDownload(
@@ -464,9 +523,28 @@ export async function triggerTrackDownload(
     visStyle?: "waveform" | "spectrum" | "circular";
   }
 ): Promise<void> {
+  const safeBase = title.replace(/[^a-zA-Z0-9_\-. ]+/g, "_").trim() || "Metis_Music";
   const url = buildTrackDownloadUrl(trackId, format, options);
   const res = await fetch(url);
   if (!res.ok) {
+    // Fallback to cached inline audio/MIDI data URL if Vercel serverless instance cold-started
+    const cached = trackInlineCache.get(trackId);
+    const fallbackDataUrl =
+      format === "mid" ? cached?.midiDataUrl : cached?.audioDataUrl;
+    if (fallbackDataUrl && format !== "mp4") {
+      const a = document.createElement("a");
+      a.href = fallbackDataUrl;
+      const ext =
+        format === "mid"
+          ? "mid"
+          : cached?.format || (fallbackDataUrl.includes("audio/wav") ? "wav" : format);
+      a.download = `${safeBase}.${ext}`;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      return;
+    }
+
     const errText = await res.text();
     let msg = `Download failed (${res.status})`;
     try {
@@ -479,10 +557,14 @@ export async function triggerTrackDownload(
   }
   const blob = await res.blob();
   const objUrl = URL.createObjectURL(blob);
-  const safeBase = title.replace(/[^a-zA-Z0-9_\-. ]+/g, "_").trim() || "Metis_Music";
+  const ct = (res.headers.get("content-type") || "").toLowerCase();
+  const outExt =
+    ct.includes("audio/wav") && format !== "mid" && format !== "mp4"
+      ? "wav"
+      : format;
   const a = document.createElement("a");
   a.href = objUrl;
-  a.download = `${safeBase}.${format}`;
+  a.download = `${safeBase}.${outExt}`;
   document.body.appendChild(a);
   a.click();
   document.body.removeChild(a);
