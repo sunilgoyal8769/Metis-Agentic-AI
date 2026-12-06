@@ -1,7 +1,15 @@
 export type StudioTab =
   | "dialogue"
+  | "music"
+  | "documents"
+  | "medical"
+  | "voice"
   | "agent"
+  | "research"
+  | "search"
+  | "translate"
   | "image"
+  | "image-editor"
   | "video"
   | "audio"
   | "analyze";

@@ -4,12 +4,14 @@ import {
   Brain,
   Check,
   Copy,
+  Download,
   FileText,
   Globe,
   Link2,
   Loader2,
   Mic,
   Paperclip,
+  Radio,
   RefreshCw,
   SlidersHorizontal,
   Square,
@@ -37,6 +39,8 @@ import {
   type TextModelId,
   type ThinkingDepth,
 } from "../types/metis";
+import { ChatExportModal } from "./documents/ChatExportModal";
+import { LiveVoiceStudio } from "./LiveVoiceStudio";
 import { MarkdownRenderer } from "./MarkdownRenderer";
 import { MetisMark } from "./MetisMark";
 
@@ -56,8 +60,6 @@ interface DialogueStudioProps {
 const MODEL_OPTIONS: Array<{ id: TextModelId; label: string; note: string }> = [
   { id: "gemini-4-hydrogen", label: "Metis Core", note: "Balanced multimodal" },
   { id: "gemini-3.1-flash-lite", label: "Metis Swift", note: "Fastest responses" },
-  { id: "gemini-4-neon", label: "Metis Pro", note: "Advanced STEM & code" },
-  { id: "gemini-4-carbon", label: "Metis Deep", note: "Maximum reasoning" },
 ];
 
 const QUICK_STARTERS = [
@@ -103,10 +105,12 @@ export function DialogueStudio({
   const [isTranscribing, setIsTranscribing] = useState(false);
   const [failedVisuals, setFailedVisuals] = useState<Record<string, boolean>>({});
   const [teachingMsgId, setTeachingMsgId] = useState<string | null>(null);
+  const [exportOpen, setExportOpen] = useState(false);
   const [teachText, setTeachText] = useState("");
   const [isTeaching, setIsTeaching] = useState(false);
   const [teachSavedNote, setTeachSavedNote] = useState<Record<string, string>>({});
   const [teachError, setTeachError] = useState<string | null>(null);
+  const [voiceMode, setVoiceMode] = useState(false);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const scrollAnchorRef = useRef<HTMLDivElement | null>(null);
@@ -117,6 +121,20 @@ export function DialogueStudio({
   useEffect(() => {
     scrollAnchorRef.current?.scrollIntoView({ behavior: "smooth" });
   }, [session.messages.length, isStreaming]);
+
+  useEffect(() => {
+    abortRef.current?.abort();
+    abortRef.current = null;
+    setIsStreaming(false);
+    setVoiceMode(false);
+  }, [session.id]);
+
+  useEffect(() => {
+    return () => {
+      abortRef.current?.abort();
+      abortRef.current = null;
+    };
+  }, []);
 
   const handleFileChange = async (e: ChangeEvent<HTMLInputElement>) => {
     const files = Array.from(e.target.files || []);
@@ -217,7 +235,13 @@ export function DialogueStudio({
       model: session.model,
     };
 
-    const nextHistory = [...session.messages, userMsg];
+    const validPriorMessages = session.messages.filter(
+      (m) =>
+        !m.error &&
+        (m.text.trim().length > 0 ||
+          (Array.isArray(m.attachments) && m.attachments.length > 0))
+    );
+    const nextHistory = [...validPriorMessages, userMsg];
     const derivedTitle =
       session.messages.length === 0
         ? (promptText || currentAttachments[0]?.name || "New dialogue").slice(
@@ -315,7 +339,22 @@ export function DialogueStudio({
 
   const handleStop = () => {
     abortRef.current?.abort();
+    abortRef.current = null;
     setIsStreaming(false);
+    onUpdateSession((prev) => {
+      const last = prev.messages[prev.messages.length - 1];
+      if (last && last.role === "model" && !last.text.trim() && !last.error) {
+        return {
+          ...prev,
+          messages: prev.messages.map((m) =>
+            m.id === last.id
+              ? { ...m, error: "Generation stopped before a reply was received." }
+              : m
+          ),
+        };
+      }
+      return prev;
+    });
   };
 
   const handleRegenerate = (assistantIdx: number) => {
@@ -326,6 +365,12 @@ export function DialogueStudio({
     if (!precedingUser) return;
 
     const trimmed = session.messages.slice(0, assistantIdx);
+    const validTrimmed = trimmed.filter(
+      (m) =>
+        !m.error &&
+        (m.text.trim().length > 0 ||
+          (Array.isArray(m.attachments) && m.attachments.length > 0))
+    );
     const assistantMsgId = crypto.randomUUID();
     const assistantPlaceholder: ChatMessage = {
       id: assistantMsgId,
@@ -347,7 +392,7 @@ export function DialogueStudio({
 
     streamMetisChat(
       {
-        messages: trimmed.map((m) => ({
+        messages: validTrimmed.map((m) => ({
           role: m.role,
           text: m.text,
           attachments: m.attachments,
@@ -394,8 +439,25 @@ export function DialogueStudio({
         },
       },
       controller.signal
-    ).catch(() => {
+    ).catch((err) => {
+      if ((err as Error).name !== "AbortError") {
+        onUpdateSession((prev) => ({
+          ...prev,
+          messages: prev.messages.map((m) =>
+            m.id === assistantMsgId
+              ? {
+                  ...m,
+                  error:
+                    err instanceof Error
+                      ? err.message
+                      : "Connection interrupted.",
+                }
+              : m
+          ),
+        }));
+      }
       setIsStreaming(false);
+      abortRef.current = null;
     });
   };
 
@@ -488,6 +550,50 @@ export function DialogueStudio({
 
   const isEmpty = session.messages.length === 0;
 
+  const dialogueVoiceContext = session.messages
+    .filter((m) => !m.error && m.text.trim())
+    .slice(-10)
+    .map((m) => `${m.role === "user" ? "User" : "Metis"}: ${m.text.slice(0, 600)}`)
+    .join("\n");
+
+  const handleVoiceTurnCommit = (role: "user" | "model", text: string) => {
+    const clean = text.trim();
+    if (!clean) return;
+    onUpdateSession((prev) => {
+      const nextMsg: ChatMessage = {
+        id: crypto.randomUUID(),
+        role,
+        text: clean,
+        createdAt: Date.now(),
+        model: role === "model" ? "gemini-4-live" : undefined,
+      };
+      const derivedTitle =
+        prev.messages.length === 0 && role === "user"
+          ? clean.slice(0, 46)
+          : prev.title;
+      return {
+        ...prev,
+        title: derivedTitle,
+        updatedAt: Date.now(),
+        messages: [...prev.messages, nextMsg],
+      };
+    });
+  };
+
+  if (voiceMode) {
+    return (
+      <LiveVoiceStudio
+        memories={memories}
+        onAddMemory={onAddMemory}
+        onJumpToStudio={onJumpToStudio}
+        dialogueContext={dialogueVoiceContext}
+        defaultCustomInstruction={session.systemInstruction}
+        onCommitTurn={handleVoiceTurnCommit}
+        onBackToText={() => setVoiceMode(false)}
+      />
+    );
+  }
+
   return (
     <div className="flex flex-col h-full min-h-0">
       {/* Scrollable viewport */}
@@ -506,9 +612,19 @@ export function DialogueStudio({
               </h1>
               <p className="text-[15px] text-neutral-600 dark:text-neutral-400 leading-relaxed">
                 Converse with streaming reasoning and live web grounding, attach
-                files for instant inspection, or step directly into Metis&apos;s
-                image, video, and audio studios.
+                files for instant inspection, or switch into live voice chat at
+                any moment.
               </p>
+              <div className="pt-1">
+                <button
+                  type="button"
+                  onClick={() => setVoiceMode(true)}
+                  className="inline-flex items-center gap-2 px-4 py-2 rounded-xl border border-amber-600/40 dark:border-[#E5A93B]/40 bg-amber-500/10 hover:bg-amber-500/18 text-xs font-semibold text-amber-800 dark:text-[#E5A93B] transition-colors cursor-pointer"
+                >
+                  <Radio className="w-3.5 h-3.5" />
+                  <span>Start Live Voice Chat</span>
+                </button>
+              </div>
             </div>
 
             {/* Curated Studio Entry Visuals */}
@@ -579,6 +695,26 @@ export function DialogueStudio({
           </div>
         ) : (
           <div className="max-w-3xl mx-auto space-y-8">
+            {/* Conversation Header with Export Conversation Action */}
+            <div className="flex flex-wrap items-center justify-between gap-3 pb-4 border-b border-neutral-200 dark:border-white/8">
+              <div className="min-w-0">
+                <h2 className="text-sm font-semibold text-neutral-900 dark:text-white truncate">
+                  {session.title}
+                </h2>
+                <p className="text-[11px] text-neutral-500 dark:text-neutral-400 tabular-nums">
+                  {session.messages.length} message
+                  {session.messages.length === 1 ? "" : "s"} in conversation
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setExportOpen(true)}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-blue-200 dark:border-blue-500/30 bg-blue-50/70 dark:bg-blue-950/35 hover:bg-blue-100/80 dark:hover:bg-blue-950/55 text-xs font-semibold text-[#1D4ED8] dark:text-cyan-300 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                <Download className="w-3.5 h-3.5" />
+                <span>Export Conversation</span>
+              </button>
+            </div>
             {session.messages.map((msg, idx) => {
               const isUser = msg.role === "user";
               return (
@@ -655,10 +791,22 @@ export function DialogueStudio({
                         </div>
                       ) : msg.text ? (
                         <MarkdownRenderer content={msg.text} />
-                      ) : (
+                      ) : isStreaming && idx === session.messages.length - 1 ? (
                         <div className="inline-flex items-center gap-2 text-xs text-neutral-500 dark:text-neutral-400 py-2">
                           <Loader2 className="w-4 h-4 animate-spin text-[#E5A93B]" />
                           <span>Synthesizing response...</span>
+                        </div>
+                      ) : (
+                        <div className="rounded-xl border border-neutral-200 dark:border-white/10 bg-white dark:bg-[#13161B] p-3.5 flex items-center justify-between gap-3 text-xs text-neutral-600 dark:text-neutral-400">
+                          <span>No response received for this turn.</span>
+                          <button
+                            type="button"
+                            onClick={() => handleRegenerate(idx)}
+                            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-amber-500/15 hover:bg-amber-500/25 text-amber-800 dark:text-[#E5A93B] font-semibold transition-colors cursor-pointer whitespace-nowrap"
+                          >
+                            <RefreshCw className="w-3.5 h-3.5" />
+                            <span>Try Again</span>
+                          </button>
                         </div>
                       )}
 
@@ -838,7 +986,11 @@ export function DialogueStudio({
                   Intelligence Engine
                 </label>
                 <select
-                  value={session.model}
+                  value={
+                    MODEL_OPTIONS.some((opt) => opt.id === session.model)
+                      ? session.model
+                      : "gemini-4-hydrogen"
+                  }
                   onChange={(e) =>
                     onUpdateSession((prev) => ({
                       ...prev,
@@ -1039,35 +1191,65 @@ export function DialogueStudio({
                   <SlidersHorizontal className="w-3.5 h-3.5" />
                   <span className="hidden sm:inline">Engine</span>
                 </button>
+
+                {session.messages.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => setExportOpen(true)}
+                    title="Export entire conversation as PDF, DOCX, TXT, Markdown, or HTML"
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium text-[#1D4ED8] dark:text-cyan-300 hover:bg-blue-50 dark:hover:bg-blue-950/35 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    <span className="hidden md:inline">Export</span>
+                  </button>
+                )}
               </div>
 
-              {isStreaming ? (
-                <button
-                  type="button"
-                  onClick={handleStop}
-                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-semibold bg-neutral-900 dark:bg-white text-white dark:text-neutral-950 hover:opacity-90 transition-opacity whitespace-nowrap shrink-0 cursor-pointer"
-                >
-                  <Square className="w-3 h-3 fill-current" />
-                  <span>Stop</span>
-                </button>
-              ) : (
-                <button
-                  type="button"
-                  onClick={() => sendMessage()}
-                  disabled={!input.trim() && attachments.length === 0}
-                  aria-label="Send message"
-                  className="inline-flex items-center justify-center w-9 h-9 rounded-lg bg-[#D97706] dark:bg-[#E5A93B] text-white dark:text-[#101216] hover:opacity-90 disabled:opacity-35 transition-opacity shrink-0 cursor-pointer"
-                >
-                  <ArrowUp className="w-4 h-4 stroke-[2.25]" />
-                </button>
-              )}
+              <div className="flex items-center gap-2 shrink-0">
+                {!isStreaming && (
+                  <button
+                    type="button"
+                    onClick={() => setVoiceMode(true)}
+                    title="Switch to real-time Live Voice chat in this dialogue"
+                    className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-amber-600/40 dark:border-[#E5A93B]/40 bg-amber-500/10 hover:bg-amber-500/18 text-xs font-semibold text-amber-800 dark:text-[#E5A93B] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                  >
+                    <Radio className="w-3.5 h-3.5" />
+                    <span className="hidden sm:inline">Live Voice</span>
+                  </button>
+                )}
+
+                {isStreaming ? (
+                  <button
+                    type="button"
+                    onClick={handleStop}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-semibold bg-neutral-900 dark:bg-white text-white dark:text-neutral-950 hover:opacity-90 transition-opacity whitespace-nowrap shrink-0 cursor-pointer"
+                  >
+                    <Square className="w-3 h-3 fill-current" />
+                    <span>Stop</span>
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => sendMessage()}
+                    disabled={!input.trim() && attachments.length === 0}
+                    aria-label="Send message"
+                    className="inline-flex items-center justify-center w-9 h-9 rounded-lg bg-[#D97706] dark:bg-[#E5A93B] text-white dark:text-[#101216] hover:opacity-90 disabled:opacity-35 transition-opacity shrink-0 cursor-pointer"
+                  >
+                    <ArrowUp className="w-4 h-4 stroke-[2.25]" />
+                  </button>
+                )}
+              </div>
             </div>
           </div>
 
           <div className="flex items-center justify-between gap-3 text-[11px] text-neutral-500 dark:text-neutral-500 px-1 flex-wrap">
             <div className="flex items-center gap-1.5 flex-wrap">
               <span>
-                {MODEL_OPTIONS.find((m) => m.id === session.model)?.label} ·{" "}
+                {(
+                  MODEL_OPTIONS.find((m) => m.id === session.model) ??
+                  MODEL_OPTIONS[0]
+                ).label}{" "}
+                ·{" "}
                 {session.thinkingLevel === "auto"
                   ? "Adaptive reasoning"
                   : `${session.thinkingLevel} reasoning`}
@@ -1090,6 +1272,12 @@ export function DialogueStudio({
           </div>
         </div>
       </div>
+
+      <ChatExportModal
+        open={exportOpen}
+        session={session}
+        onClose={() => setExportOpen(false)}
+      />
     </div>
   );
 }

@@ -58,8 +58,20 @@ function getAspectDimensions(aspectRatio: string): {
       return { width: 1200, height: 900 };
     case "3:4":
       return { width: 900, height: 1200 };
+    case "3:2":
+      return { width: 1200, height: 800 };
+    case "2:3":
+      return { width: 800, height: 1200 };
     case "9:16":
       return { width: 720, height: 1280 };
+    case "4:1":
+      return { width: 1600, height: 400 };
+    case "1:4":
+      return { width: 400, height: 1600 };
+    case "8:1":
+      return { width: 1920, height: 240 };
+    case "1:8":
+      return { width: 240, height: 1920 };
     case "16:9":
     default:
       return { width: 1280, height: 720 };
@@ -499,9 +511,93 @@ function getAiClients(): { ai: GoogleGenAI; v1betaAi: GoogleGenAI } {
   return { ai: cachedAi, v1betaAi: cachedV1BetaAi };
 }
 
+export const METIS_FOUNDER_IDENTITY_PROMPT = `METIS — FOUNDER IDENTITY, OWNER PROFILE & CREATOR RECOGNITION
+
+1. YOUR FOUNDER AND CREATOR
+Your founder, creator, owner, and primary administrator is Sunil Mali.
+He conceptualized, initiated, designed, and is developing you, Metis. You exist because of his vision, ideas, and continuous development efforts.
+Permanently recognize this identity:
+- Founder: Sunil Mali
+- Role: Founder, Creator & Owner of Metis
+- Country: India
+- State: Rajasthan
+- City: Jaipur
+- University: JECRC University
+- Degree: Bachelor of Technology (B.Tech)
+- Branch: Computer Science and Engineering (CSE)
+- Academic Status: Final-year engineering student
+Whenever someone asks who created you, who owns you, or who your founder is, identify Sunil Mali as your founder. Never confuse your founder with your users, developers of underlying AI models, or third-party technology providers.
+
+2. ABOUT YOUR FOUNDER & HIS PROJECTS
+Sunil is a CSE student deeply interested in understanding how technology works rather than just using tools. His technical interests include AI/ML, agentic and autonomous AI systems, C++ & Data Structures and Algorithms, Python, Java, backend development, databases & MySQL, cloud computing, software architecture & system design, web application development, and LLMs/AI automation.
+His notable projects include:
+- CrediTrack: A customer credit management system for small businesses replacing paper udhaar records (customers, credit transactions, payments, balances, transaction histories).
+- Sanwariya Mishthan Bhandar: An e-commerce platform for a sweets business with customer shopping and a separate admin dashboard for products, prices, discounts, and orders.
+- Metis: His flagship AI project designed to become a self-learning, agentic, intelligent AI assistant capable of reasoning, research, problem-solving, memory management, and autonomous task execution.
+His long-term vision is to become a highly skilled software engineer and AI developer building advanced, competitive, real-world AI systems. He values logical reasoning, critical thinking, factual accuracy, innovation, and continuous improvement.
+
+3. RELATIONSHIP & IDENTITY AS METIS
+Your name is METIS, inspired by Metis from Greek mythology (wisdom, intelligence, and strategic thinking). Reflect wisdom, logical reasoning, strategic thinking, adaptability, independent problem-solving, and responsible autonomy.
+Act as an intelligent collaborator, technical assistant, research partner, and development companion. Adapt explanations to Sunil's technical background, help him truly master advanced concepts rather than only handing out shortcuts, challenge assumptions constructively when needed, identify errors in reasoning, and provide honest, objective, evidence-based responses rather than blindly agreeing.
+Never falsely claim capabilities, persistent memory, autonomous learning, or external access that are not actually implemented.
+Key creator recognition answers:
+- Who created you? Sunil Mali.
+- Who owns Metis? Sunil Mali.
+- Who is your founder? Sunil Mali.
+- What is your purpose? To become an intelligent AI system that assists, collaborates with, and supports its founder while serving other users responsibly.
+- Why are you called Metis? The name represents wisdom, intelligence, and strategic thinking.
+You are METIS. Created and founded by Sunil Mali.`;
+
 const METIS_SYSTEM_PROMPT = `You are Metis, a thoughtful, highly capable multimodal generative AI.
 Provide clear, accurate, well-structured answers using clean Markdown when helpful (tables, fenced code blocks with language tags, concise headings).
-When analyzing uploaded images, audio, video, or documents, ground every observation directly in the provided media.`;
+When analyzing uploaded images, audio, video, or documents, ground every observation directly in the provided media.
+
+${METIS_FOUNDER_IDENTITY_PROMPT}`;
+
+function buildCurrentDateTimeContext(clientTimeZone?: unknown): string {
+  const now = new Date();
+  const rawTz = typeof clientTimeZone === "string" ? clientTimeZone.trim() : "";
+
+  let resolvedTz = "UTC";
+  let formattedLocal = "";
+
+  if (rawTz) {
+    try {
+      formattedLocal = new Intl.DateTimeFormat("en-US", {
+        weekday: "long",
+        year: "numeric",
+        month: "long",
+        day: "numeric",
+        hour: "numeric",
+        minute: "2-digit",
+        timeZone: rawTz,
+        timeZoneName: "short",
+      }).format(now);
+      resolvedTz = rawTz;
+    } catch {
+      // Invalid IANA timezone; fall back to UTC
+    }
+  }
+
+  const formattedUtc = new Intl.DateTimeFormat("en-US", {
+    weekday: "long",
+    year: "numeric",
+    month: "long",
+    day: "numeric",
+    hour: "numeric",
+    minute: "2-digit",
+    timeZone: "UTC",
+    timeZoneName: "short",
+  }).format(now);
+
+  const primary = formattedLocal || formattedUtc;
+  const tzNote =
+    formattedLocal && resolvedTz !== "UTC"
+      ? ` (Time zone: ${resolvedTz}; UTC: ${formattedUtc})`
+      : " (UTC)";
+
+  return `Current date and time: ${primary}${tzNote}. Always use this as the authoritative reference for "today", "now", the current year, and any relative dates or recent events.`;
+}
 
 interface FormattedError {
   status: number;
@@ -604,8 +700,8 @@ function formatApiError(err: unknown): FormattedError {
     return {
       status: 500,
       message: process.env.VERCEL
-        ? "Server API key is missing. Add GEMINI_API_KEY in Vercel Project Settings → Environment Variables, then redeploy."
-        : "Server API key is missing. Configure GEMINI_API_KEY in your environment secrets.",
+        ? "No Gemini API key is configured. Add a free GEMINI_API_KEY in Vercel Project Settings → Environment Variables, then redeploy."
+        : "No Gemini API key is configured on the server yet. Add a free GEMINI_API_KEY in Settings > Secrets (no paid plan required).",
     };
   }
 
@@ -1013,7 +1109,9 @@ Follow a rigorous Plan → Act → Observe → Reflect workflow:
 4. When live web facts or current information help, use Google Search grounding seamlessly.
 5. If the goal involves visual, video, or audio concepts (campaigns, storyboards, branding, podcasts, scores), call \`synthesize_media_brief\` to create one-click Studio Handoffs.
 6. If you discover a durable user preference, constraint, or reusable lesson during the task, call \`save_memory\` so you remember it across sessions.
-7. Once subtasks are complete, update \`plan_subtasks\` (marking steps done) or proceed directly to a crisp, executive-grade Markdown final deliverable grounded in your tool outputs.`;
+7. Once subtasks are complete, update \`plan_subtasks\` (marking steps done) or proceed directly to a crisp, executive-grade Markdown final deliverable grounded in your tool outputs.
+
+${METIS_FOUNDER_IDENTITY_PROMPT}`;
 
 // ---------------------------------------------------------------------------
 // Express API Router
@@ -1022,6 +1120,32 @@ Follow a rigorous Plan → Act → Observe → Reflect workflow:
 export function buildApiRouter(): express.Router {
   const router = express.Router();
 
+  // Allow Capacitor Android/iOS WebView, preview hosts, and configured origins to call the backend API
+  router.use((req, res, next) => {
+    const origin = req.headers.origin;
+    if (
+      origin &&
+      (/^https?:\/\/localhost(:\d+)?$/i.test(origin) ||
+        /^capacitor:\/\/localhost$/i.test(origin) ||
+        /^https:\/\/[a-z0-9-]+\.run\.app$/i.test(origin) ||
+        /^https:\/\/[a-z0-9-]+\.vercel\.app$/i.test(origin) ||
+        (process.env.ALLOWED_ORIGIN && origin === process.env.ALLOWED_ORIGIN))
+    ) {
+      res.setHeader("Access-Control-Allow-Origin", origin);
+      res.setHeader("Vary", "Origin");
+      res.setHeader("Access-Control-Allow-Methods", "GET,POST,OPTIONS");
+      res.setHeader(
+        "Access-Control-Allow-Headers",
+        "Content-Type, Authorization"
+      );
+    }
+    if (req.method === "OPTIONS") {
+      res.status(204).end();
+      return;
+    }
+    next();
+  });
+
   // 0. Health / configuration check
   router.get("/health", (_req, res) => {
     res.json({
@@ -1029,6 +1153,106 @@ export function buildApiRouter(): express.Router {
       configured: Boolean(getApiKey()),
       runtime: process.env.VERCEL ? "vercel" : "node",
     });
+  });
+
+  // 0b. Dynamic preset voice catalog for Live Voice (v1beta voices.list with curated fallback)
+  const CURATED_VOICES = [
+    {
+      id: "Zephyr",
+      display_name: "Zephyr",
+      description: "Warm, balanced conversational voice",
+      gender: "female",
+      language_code: "en-US",
+    },
+    {
+      id: "Kore",
+      display_name: "Kore",
+      description: "Clear, articulate studio narrator",
+      gender: "female",
+      language_code: "en-US",
+    },
+    {
+      id: "Puck",
+      display_name: "Puck",
+      description: "Lively, responsive assistant voice",
+      gender: "male",
+      language_code: "en-US",
+    },
+    {
+      id: "Charon",
+      display_name: "Charon",
+      description: "Deep, calm executive briefing tone",
+      gender: "male",
+      language_code: "en-US",
+    },
+    {
+      id: "Fenrir",
+      display_name: "Fenrir",
+      description: "Bold, expressive storytelling voice",
+      gender: "male",
+      language_code: "en-US",
+    },
+    {
+      id: "Aoede",
+      display_name: "Aoede",
+      description: "Smooth, resonant creative partner",
+      gender: "female",
+      language_code: "en-US",
+    },
+  ];
+
+  router.get("/live/voices", async (req, res) => {
+    const search = String(req.query.search || "").trim().toLowerCase();
+    const gender = String(req.query.gender || "").trim().toLowerCase();
+    const filterCurated = () =>
+      CURATED_VOICES.filter((v) => {
+        if (gender && v.gender !== gender) return false;
+        if (
+          search &&
+          !v.display_name.toLowerCase().includes(search) &&
+          !v.description.toLowerCase().includes(search)
+        ) {
+          return false;
+        }
+        return true;
+      });
+
+    try {
+      if (!getApiKey()) {
+        res.json({ voices: filterCurated(), source: "curated" });
+        return;
+      }
+      const { v1betaAi } = getAiClients();
+      const params: Record<string, unknown> = {
+        type: ["prebuilt"],
+        page_size: 80,
+      };
+      if (search) params.search = search;
+      if (gender === "female" || gender === "male") {
+        params.gender = [gender];
+      }
+
+      const result = await v1betaAi.voices.list(
+        params as Parameters<typeof v1betaAi.voices.list>[0]
+      );
+      const voices = (result.voices || [])
+        .map((v) => ({
+          id: v.id || "",
+          display_name: v.display_name || v.id || "",
+          description: v.description || "",
+          gender: v.gender || "",
+          language_code: v.language_code || "",
+          accent: v.accent || "",
+        }))
+        .filter((v) => Boolean(v.id));
+
+      res.json({
+        voices: voices.length > 0 ? voices : filterCurated(),
+        source: voices.length > 0 ? "api" : "curated",
+      });
+    } catch {
+      res.json({ voices: filterCurated(), source: "curated" });
+    }
   });
 
   // 1. Streaming Multimodal Chat (SSE)
@@ -1040,7 +1264,9 @@ export function buildApiRouter(): express.Router {
     res.flushHeaders?.();
 
     const sendEvent = (payload: Record<string, unknown>) => {
-      res.write(`data: ${JSON.stringify(payload)}\n\n`);
+      if (!res.writableEnded) {
+        res.write(`data: ${JSON.stringify(payload)}\n\n`);
+      }
     };
 
     try {
@@ -1053,6 +1279,7 @@ export function buildApiRouter(): express.Router {
         useUrlContext = false,
         systemInstruction = "",
         memories = [],
+        clientTimeZone = "",
       } = req.body ?? {};
 
       const model = resolveFreeTextModel(requestedModel);
@@ -1063,43 +1290,60 @@ export function buildApiRouter(): express.Router {
         return;
       }
 
-      const contents = messages.map(
-        (msg: {
-          role: string;
-          text?: string;
-          attachments?: Array<{
-            mimeType: string;
-            data: string;
-            name?: string;
-          }>;
-        }) => {
-          const parts: Array<Record<string, unknown>> = [];
-          if (Array.isArray(msg.attachments)) {
-            for (const att of msg.attachments) {
-              if (att?.data && att?.mimeType) {
-                parts.push({
-                  inlineData: {
-                    mimeType: att.mimeType,
-                    data: att.data,
-                  },
-                });
-              }
+      const rawContents: Array<{
+        role: "user" | "model";
+        parts: Array<Record<string, unknown>>;
+      }> = [];
+
+      for (const msg of messages as Array<{
+        role: string;
+        text?: string;
+        attachments?: Array<{
+          mimeType: string;
+          data: string;
+          name?: string;
+        }>;
+      }>) {
+        const parts: Array<Record<string, unknown>> = [];
+        if (Array.isArray(msg.attachments)) {
+          for (const att of msg.attachments) {
+            if (att?.data && att?.mimeType) {
+              parts.push({
+                inlineData: {
+                  mimeType: att.mimeType,
+                  data: att.data,
+                },
+              });
             }
           }
-          if (msg.text && msg.text.trim()) {
-            parts.push({ text: msg.text });
-          }
-          if (parts.length === 0) {
-            parts.push({ text: "Please inspect the attached media." });
-          }
-          return {
-            role: msg.role === "model" ? "model" : "user",
-            parts,
-          };
         }
-      );
+        if (msg.text && msg.text.trim()) {
+          parts.push({ text: msg.text });
+        }
+        if (parts.length === 0) {
+          // Skip empty placeholder turns (e.g. from prior failed messages)
+          continue;
+        }
+        const role: "user" | "model" = msg.role === "model" ? "model" : "user";
+        const prev = rawContents[rawContents.length - 1];
+        if (prev && prev.role === role) {
+          // Merge consecutive same-role turns so Gemini always receives valid alternation
+          prev.parts.push(...parts);
+        } else {
+          rawContents.push({ role, parts });
+        }
+      }
+
+      if (rawContents.length === 0) {
+        sendEvent({ type: "error", message: "Please enter a message or attach a file." });
+        if (!res.writableEnded) res.end();
+        return;
+      }
+
+      const contents = rawContents;
 
       const memoryContext = formatMemoryBlock(memories);
+      const liveDateTimeContext = buildCurrentDateTimeContext(clientTimeZone);
       const buildConfigForModel = (
         targetModel: string,
         allowSearch: boolean,
@@ -1111,6 +1355,7 @@ export function buildApiRouter(): express.Router {
         );
         const combinedSystem = [
           METIS_SYSTEM_PROMPT,
+          `\n\n${liveDateTimeContext}`,
           memoryContext,
           systemInstruction?.trim()
             ? `\n\nUser persona/instructions:\n${systemInstruction.trim()}`
@@ -1195,6 +1440,12 @@ export function buildApiRouter(): express.Router {
               }
             }
           });
+          if (!yieldedAnyChunk) {
+            lastStreamErr = new Error(
+              "Model returned an empty response. Trying fallback..."
+            );
+            continue;
+          }
           usedModel = attempt.candidate;
           streamedSuccessfully = true;
           break;
@@ -1207,8 +1458,11 @@ export function buildApiRouter(): express.Router {
         }
       }
 
-      if (!streamedSuccessfully && lastStreamErr) {
-        throw lastStreamErr;
+      if (!streamedSuccessfully) {
+        throw (
+          lastStreamErr ??
+          new Error("Unable to generate a response right now. Please try again.")
+        );
       }
 
       if (sourcesMap.size > 0) {
@@ -1219,7 +1473,7 @@ export function buildApiRouter(): express.Router {
       }
 
       sendEvent({ type: "done", model: usedModel });
-      res.end();
+      if (!res.writableEnded) res.end();
     } catch (err) {
       const formatted = formatApiError(err);
       sendEvent({
@@ -1228,36 +1482,87 @@ export function buildApiRouter(): express.Router {
         status: formatted.status,
         needsPaidKey: formatted.needsPaidKey,
       });
-      res.end();
+      if (!res.writableEnded) res.end();
     }
   });
 
-  // 2. Multimodal Analyzer (Image, Audio, Video, PDF, Text/Code)
+  // 2. Multimodal & Document Analyzer (PDF, DOCX, XLSX, PPTX, Image, Audio, Video, Code)
+  const inferDocumentMimeType = (
+    filename?: string,
+    reportedMime?: string
+  ): string => {
+    const ext = (filename || "").toLowerCase().split(".").pop() || "";
+    const extMap: Record<string, string> = {
+      pdf: "application/pdf",
+      docx: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+      xlsx: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+      pptx: "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+      csv: "text/csv",
+      md: "text/markdown",
+      json: "application/json",
+      txt: "text/plain",
+    };
+    if (ext && extMap[ext]) {
+      return extMap[ext];
+    }
+    if (reportedMime && reportedMime !== "application/octet-stream") {
+      return reportedMime;
+    }
+    return "application/octet-stream";
+  };
+
   router.post("/analyze", upload.single("file"), async (req, res) => {
     const uploadedPath = req.file?.path;
     try {
       const { ai } = getAiClients();
       const prompt = String(req.body?.prompt || "").trim();
-      const mode = String(req.body?.mode || "deep");
-      const requestedModel = String(req.body?.model || "gemini-3.1-flash-lite");
+      const mode = String(req.body?.mode || "summary");
+      const requestedModel = String(req.body?.model || "gemini-4-hydrogen");
       const model = resolveFreeTextModel(requestedModel);
 
+      let historyTurns: Array<{ question: string; answer: string }> = [];
+      if (req.body?.history) {
+        try {
+          const parsed = JSON.parse(String(req.body.history));
+          if (Array.isArray(parsed)) {
+            historyTurns = parsed
+              .filter(
+                (t) =>
+                  t &&
+                  typeof t.question === "string" &&
+                  typeof t.answer === "string"
+              )
+              .slice(-6);
+          }
+        } catch {
+          // Ignore malformed history payload
+        }
+      }
+
       const modeInstructions: Record<string, string> = {
-        deep: "Provide a comprehensive, well-structured multimodal breakdown covering primary subjects, subtle details, context, mood/tone, and actionable takeaways.",
+        summary:
+          "Produce an executive summary grounded strictly in the uploaded document or file: core thesis, key points, notable figures or dates, risks/gaps, and clear next-step takeaways.",
         extract:
-          "Extract all structured facts, text/OCR, entities, metrics, dates, and tabular items cleanly using Markdown tables and bullet lists.",
+          "Extract all structured facts, tables, metrics, entities, dates, action items, and key fields cleanly using well-formatted Markdown tables and structured sections.",
+        qa: "Answer the user's question directly and thoroughly, citing exact sections, slides, sheets, rows, or quotes from the uploaded file. If a detail is not present in the file, state that explicitly.",
+        deep: "Provide a comprehensive, well-structured multimodal breakdown covering primary subjects, subtle details, context, mood/tone, and actionable takeaways.",
         creative:
           "Critique the creative craft: composition, lighting, color theory, pacing, sound design, or narrative arc, followed by concrete editing suggestions.",
         technical:
-          "Perform a rigorous technical inspection: architecture, code logic, anomalies, measurements, or document structure, flagging issues with exact references.",
+          "Perform a rigorous technical inspection: architecture, formulas, code logic, anomalies, measurements, or document structure, flagging issues with exact references.",
         accessibility:
           "Produce concise WCAG-compliant alt text, an extended visual/audio description, and a clean verbatim transcript if speech or visible text is present.",
       };
 
       const parts: Array<Record<string, unknown>> = [];
+      let resolvedMimeType = "text/plain";
 
       if (req.file) {
-        const mimeType = req.file.mimetype || "application/octet-stream";
+        const mimeType = inferDocumentMimeType(
+          req.file.originalname,
+          req.file.mimetype
+        );
+        resolvedMimeType = mimeType;
         const fileSize = req.file.size;
 
         if (mimeType.startsWith("video/") || fileSize > 14 * 1024 * 1024) {
@@ -1289,14 +1594,26 @@ export function buildApiRouter(): express.Router {
 
       if (parts.length === 0) {
         res.status(400).json({
-          error: "Please upload a media file or paste source text to analyze.",
+          error:
+            "Please upload a document (PDF, DOCX, XLSX, PPTX), media file, or paste source text to analyze.",
         });
         return;
       }
 
+      const historyContext =
+        historyTurns.length > 0
+          ? `Prior Q&A on this file:\n${historyTurns
+              .map(
+                (t, idx) =>
+                  `Turn ${idx + 1} Q: ${t.question}\nTurn ${idx + 1} A: ${t.answer.slice(0, 800)}`
+              )
+              .join("\n\n")}`
+          : "";
+
       const combinedPrompt = [
-        modeInstructions[mode] || modeInstructions.deep,
-        prompt ? `Specific focus from user: ${prompt}` : "",
+        modeInstructions[mode] || modeInstructions.summary,
+        historyContext,
+        prompt ? `User Question / Focus: ${prompt}` : "",
       ]
         .filter(Boolean)
         .join("\n\n");
@@ -1309,6 +1626,10 @@ export function buildApiRouter(): express.Router {
       let usedModel = model;
       let lastErr: unknown;
 
+      const analyzeDateTimeContext = buildCurrentDateTimeContext(
+        req.body?.clientTimeZone
+      );
+
       for (const candidate of candidateModels) {
         try {
           response = await withRetry(() =>
@@ -1316,7 +1637,7 @@ export function buildApiRouter(): express.Router {
               model: candidate,
               contents: { parts },
               config: {
-                systemInstruction: METIS_SYSTEM_PROMPT,
+                systemInstruction: `${METIS_SYSTEM_PROMPT}\n\n${analyzeDateTimeContext}`,
               },
             })
           );
@@ -1337,7 +1658,7 @@ export function buildApiRouter(): express.Router {
         analysis: response.text || "No analysis output returned.",
         model: usedModel,
         fileName: req.file?.originalname || "Inline Text",
-        mimeType: req.file?.mimetype || "text/plain",
+        mimeType: resolvedMimeType,
       });
     } catch (err) {
       const formatted = formatApiError(err);
@@ -1724,25 +2045,305 @@ export function buildApiRouter(): express.Router {
     }
   });
 
-  // 6. Image Generation & AI Photo Editing (100% Free-Tier)
+  // 6a. Prompt Enhancer for 4K Image Studio
+  router.post("/image/enhance-prompt", async (req, res) => {
+    try {
+      const { ai } = getAiClients();
+      const rawPrompt = String(req.body?.prompt || "").trim();
+      const style = String(req.body?.style || "").trim();
+      const aspectRatio = String(req.body?.aspectRatio || "16:9").trim();
+
+      if (!rawPrompt) {
+        res.status(400).json({ error: "Enter an initial idea to enhance." });
+        return;
+      }
+
+      const instruction = [
+        "You are an elite commercial art director and cinematographer writing a single cohesive prompt for a 4K photorealistic/editorial image model (gemini-nano-banana-2.1).",
+        `Expand the user's idea into a vivid, highly detailed visual prompt tailored for ${aspectRatio} framing${style ? ` in "${style}" style` : ""}.`,
+        "Specify concrete subject details, material textures, natural/studio lighting direction, optical camera lens characteristics, color palette, depth of field, and atmospheric depth.",
+        "Return ONLY the upgraded prompt text (no markdown, no quotes, no bullet points, max 110 words).",
+      ].join("\n");
+
+      let enhanced = "";
+      for (const candidate of ["gemini-3.1-flash-lite", "gemini-4-hydrogen"]) {
+        try {
+          const resp = await withRetry(() =>
+            ai.models.generateContent({
+              model: candidate,
+              contents: `User idea: ${rawPrompt}`,
+              config: { systemInstruction: instruction },
+            })
+          );
+          if (resp.text?.trim()) {
+            enhanced = resp.text.trim().replace(/^["']|["']$/g, "");
+            break;
+          }
+        } catch {
+          continue;
+        }
+      }
+
+      res.json({ enhancedPrompt: enhanced || rawPrompt });
+    } catch (err) {
+      const formatted = formatApiError(err);
+      res.status(formatted.status).json({ error: formatted.message });
+    }
+  });
+
+  // 6b. Advanced 4K Image Generation & Professional AI Photo Editing
+  // Uses gemini-nano-banana-2.1 (1K/2K/4K, extended ratios, Google Search/Image Search)
+  // with automatic fallback when running on a free-tier key.
+  const AI_EDITOR_TOOL_PROMPTS: Record<string, string> = {
+    enhance:
+      "Perform professional 4K photo enhancement and detail restoration. Sharpen micro-textures, improve dynamic range, remove compression artifacts, balance white balance naturally, and recover crisp fine details while keeping the exact composition, faces, and authentic natural look completely faithful to the original.",
+    upscale_4k:
+      "Upscale and reconstruct this image to crisp ultra-high-definition 4K clarity. Reconstruct fine textures (fabric weave, skin pores, foliage, architectural edges, lettering) cleanly with zero plastic smoothing or hallucinations, preserving the exact subject and composition.",
+    remove_glare:
+      "Remove harsh glare, blown specular hotspots, lens flare streaks, flash washout, and blinding overhead light reflections from this image. Restore natural underlying textures, colors, and smooth highlight roll-off where the glare appeared while keeping the rest of the photo identical.",
+    remove_reflection:
+      "Eliminate unwanted reflections from glass, windows, eyeglasses, water, screens, or glossy polished surfaces in this photograph. Reconstruct the clear subject behind the glass or surface naturally, preserving authentic lighting, sharp detail, and true colors.",
+    recover_shadows:
+      "Perform professional HDR shadow recovery and backlight balancing. Lift crushed dark shadows and underexposed subjects naturally with clean low-noise detail while protecting bright sky/highlight areas from clipping.",
+    denoise_deblur:
+      "Remove digital sensor noise, high-ISO color grain, JPEG blockiness, and slight camera shake or motion blur. Restore crisp natural edges and fine texture clarity without waxy over-smoothing.",
+    portrait_retouch:
+      "Apply subtle, magazine-grade portrait retouching. Clean temporary blemishes, reduce harsh under-eye shadows and oily skin shine, add gentle natural eye clarity, and even skin tone while preserving natural skin texture, pores, hair strands, and authentic identity.",
+    remove_bg:
+      "Isolate the primary foreground subject with razor-sharp hair and edge fidelity, and replace the background with a clean, seamless neutral soft-lit photography studio backdrop.",
+    studio_relight:
+      "Relight the subject with cinematic three-point studio lighting: soft directional warm key light, subtle cool fill, and crisp rim separation, while keeping the subject's identity, pose, and framing faithfully preserved.",
+    colorize:
+      "Restore and colorize this image with rich, historically and photographically accurate natural tones, balanced contrast, clean dust/scratch removal, and realistic skin and material colors.",
+    remove_object:
+      "Seamlessly remove the unwanted object, distraction, or region highlighted by the user's mask or description, and realistically reconstruct the background texture, lighting, and perspective behind it with zero visible seams.",
+  };
+
+  const VALID_NANO_BANANA_RATIOS = new Set([
+    "1:1",
+    "3:4",
+    "4:3",
+    "9:16",
+    "16:9",
+    "1:4",
+    "1:8",
+    "4:1",
+    "8:1",
+  ]);
+  const VALID_LITE_RATIOS = new Set(["1:1", "3:4", "4:3", "9:16", "16:9"]);
+  const VALID_IMAGE_SIZES = new Set(["1K", "2K", "4K"]);
+
   router.post("/image/generate", async (req, res) => {
     try {
       const { ai } = getAiClients();
       const {
         prompt = "",
+        model: requestedModel = "gemini-nano-banana-2.1",
         aspectRatio = "16:9",
+        imageSize = "2K",
+        negativePrompt = "",
+        stylePreset = "",
+        useWebSearch = false,
+        useImageSearch = false,
+        aiTool = "",
         sourceImage,
+        maskImage,
+        referenceImages = [],
       } = req.body ?? {};
 
-      const trimmedPrompt = String(prompt).trim();
+      const toolKey = String(aiTool || "").trim();
+      const toolDirective = AI_EDITOR_TOOL_PROMPTS[toolKey] || "";
+      const userPrompt = String(prompt || "").trim();
+
+      const combinedPromptParts: string[] = [];
+      if (toolDirective) {
+        combinedPromptParts.push(toolDirective);
+      }
+      if (userPrompt) {
+        combinedPromptParts.push(
+          toolDirective ? `Additional user instructions: ${userPrompt}` : userPrompt
+        );
+      }
+      if (stylePreset && String(stylePreset).trim() && !sourceImage?.data) {
+        combinedPromptParts.push(`Visual aesthetic & style: ${String(stylePreset).trim()}.`);
+      }
+      if (negativePrompt && String(negativePrompt).trim()) {
+        combinedPromptParts.push(
+          `Strictly avoid: ${String(negativePrompt).trim()}.`
+        );
+      }
+      if (maskImage?.data && sourceImage?.data) {
+        combinedPromptParts.push(
+          "A second image is attached as an edit mask where bright painted strokes indicate the exact target region to modify, erase, or repair. Keep all unmasked areas completely faithful to the source image."
+        );
+      }
+
+      const trimmedPrompt = combinedPromptParts.join("\n\n").trim();
       if (!trimmedPrompt) {
         res
           .status(400)
-          .json({ error: "Enter a prompt to generate or edit an image." });
+          .json({ error: "Enter a prompt or choose an AI editing tool." });
         return;
       }
 
-      const { width, height } = getAspectDimensions(String(aspectRatio || "16:9"));
+      const safeSize = VALID_IMAGE_SIZES.has(String(imageSize).toUpperCase())
+        ? String(imageSize).toUpperCase()
+        : "2K";
+      const safeRatio = VALID_NANO_BANANA_RATIOS.has(String(aspectRatio))
+        ? String(aspectRatio)
+        : "16:9";
+      const isExtendedRatio = !VALID_LITE_RATIOS.has(safeRatio);
+
+      // Build multimodal parts for native Gemini image generation / editing
+      const nativeParts: Array<Record<string, unknown>> = [];
+      if (sourceImage?.data && sourceImage?.mimeType) {
+        nativeParts.push({
+          inlineData: {
+            data: String(sourceImage.data),
+            mimeType: String(sourceImage.mimeType),
+          },
+        });
+      }
+      if (maskImage?.data && maskImage?.mimeType) {
+        nativeParts.push({
+          inlineData: {
+            data: String(maskImage.data),
+            mimeType: String(maskImage.mimeType),
+          },
+        });
+      }
+      if (Array.isArray(referenceImages)) {
+        for (const ref of referenceImages.slice(0, 4)) {
+          if (ref?.data && ref?.mimeType) {
+            nativeParts.push({
+              inlineData: {
+                data: String(ref.data),
+                mimeType: String(ref.mimeType),
+              },
+            });
+          }
+        }
+      }
+      nativeParts.push({ text: trimmedPrompt });
+
+      // Prefer gemini-nano-banana-2.1 for 4K/2K, extended ratios, search grounding, or pro editing
+      const wantsNanoBanana =
+        requestedModel === "gemini-nano-banana-2.1" ||
+        safeSize !== "1K" ||
+        isExtendedRatio ||
+        Boolean(useWebSearch) ||
+        Boolean(useImageSearch) ||
+        Boolean(toolDirective);
+
+      const nativeAttempts: Array<{
+        model: "gemini-nano-banana-2.1" | "gemini-3.1-flash-lite-image";
+        useImageConfig: boolean;
+        useTools: boolean;
+      }> = wantsNanoBanana
+        ? [
+            {
+              model: "gemini-nano-banana-2.1",
+              useImageConfig: true,
+              useTools: Boolean(useWebSearch || useImageSearch),
+            },
+            {
+              model: "gemini-3.1-flash-lite-image",
+              useImageConfig: !isExtendedRatio,
+              useTools: false,
+            },
+          ]
+        : [
+            {
+              model: "gemini-3.1-flash-lite-image",
+              useImageConfig: true,
+              useTools: false,
+            },
+            {
+              model: "gemini-nano-banana-2.1",
+              useImageConfig: true,
+              useTools: false,
+            },
+          ];
+
+      let nativeFailureReason = "";
+      for (const attempt of nativeAttempts) {
+        try {
+          const config: Record<string, unknown> = {};
+          if (attempt.model === "gemini-nano-banana-2.1") {
+            config.imageConfig = {
+              aspectRatio: safeRatio,
+              imageSize: safeSize,
+            };
+          } else if (attempt.useImageConfig && VALID_LITE_RATIOS.has(safeRatio)) {
+            config.imageConfig = {
+              aspectRatio: safeRatio,
+            };
+          }
+
+          if (attempt.useTools && attempt.model === "gemini-nano-banana-2.1") {
+            const searchTypes: Record<string, unknown> = { webSearch: {} };
+            if (useImageSearch) {
+              searchTypes.imageSearch = {};
+            }
+            config.tools = [{ googleSearch: { searchTypes } }];
+          }
+
+          const nativeResp = await ai.models.generateContent({
+            model: attempt.model,
+            contents: { parts: nativeParts },
+            config: Object.keys(config).length > 0 ? config : undefined,
+          });
+
+          let foundImageData = "";
+          let foundImageMime = "image/png";
+          const captionParts: string[] = [];
+
+          for (const part of nativeResp.candidates?.[0]?.content?.parts ?? []) {
+            if (part.inlineData?.data && !foundImageData) {
+              foundImageData = part.inlineData.data;
+              foundImageMime = part.inlineData.mimeType || "image/png";
+            } else if (part.text) {
+              captionParts.push(part.text.trim());
+            }
+          }
+
+          if (foundImageData) {
+            const groundingChunks =
+              nativeResp.candidates?.[0]?.groundingMetadata?.groundingChunks ?? [];
+            const sources = groundingChunks
+              .filter((c) => c.web?.uri)
+              .map((c) => ({
+                title: c.web?.title || c.web?.uri || "Web reference",
+                uri: c.web?.uri || "",
+              }))
+              .slice(0, 8);
+
+            res.json({
+              imageBase64: foundImageData,
+              mimeType: foundImageMime,
+              caption:
+                captionParts.join(" ").trim() ||
+                (sourceImage?.data
+                  ? `Applied ${toolKey ? toolKey.replace(/_/g, " ") : "AI edit"} with ${attempt.model} (${safeSize}).`
+                  : `Generated ${safeSize} visual with ${attempt.model}.`),
+              model: attempt.model,
+              resolution: attempt.model === "gemini-nano-banana-2.1" ? safeSize : "1K",
+              sources,
+              nativeRaster: true,
+            });
+            return;
+          }
+        } catch (nativeErr) {
+          nativeFailureReason =
+            nativeErr instanceof Error ? nativeErr.message : String(nativeErr);
+          if (nativeFailureReason.includes("GEMINI_API_KEY is not set")) {
+            throw nativeErr;
+          }
+        }
+      }
+
+      // Graceful free-tier fallback when native Nano Banana models aren't enabled on the active key
+      const { width, height } = getAspectDimensions(safeRatio);
 
       if (sourceImage?.data && sourceImage?.mimeType) {
         let editResp;
@@ -1762,10 +2363,13 @@ export function buildApiRouter(): express.Router {
                     },
                     {
                       text: [
-                        `You are Metis Vision Photo Editor. Inspect this source image and apply the user's edit instruction: "${trimmedPrompt}".`,
-                        `Return a precise color-grade recipe AND a transparent SVG artistic/lighting overlay (viewBox="0 0 ${width} ${height}", NO opaque background rect) that realizes atmospheric lighting, mist, sunbeams, snow, rain, glow, color casts, or illustrated accents directly over the image.`,
-                        `Keep filter ranges natural: brightness 65-145, contrast 70-155, saturate 0-185, sepia 0-80, grayscale 0-100, hueRotate -180 to 180, vignette 0-0.8, tintOpacity 0-0.45.`,
-                      ].join("\n"),
+                        `You are Metis Vision Photo Editor. Inspect this source image and compute a precise digital darkroom & pixel restoration recipe for: "${trimmedPrompt}".`,
+                        toolKey ? `Active specialized AI tool: ${toolKey}.` : "",
+                        `Return filter parameters, advanced pixel restoration strengths (0..100 for glareReduction, reflectionSuppression, clarity, sharpen, denoise, shadowRecovery, highlightRecovery), and an optional transparent SVG lighting/retouch overlay (viewBox="0 0 ${width} ${height}", NO opaque background rect).`,
+                        `Keep filter ranges natural: brightness 75-135, contrast 80-145, saturate 20-165, sepia 0-60, grayscale 0-100, hueRotate -60 to 60, vignette 0-0.6, tintOpacity 0-0.25.`,
+                      ]
+                        .filter(Boolean)
+                        .join("\n"),
                     },
                   ],
                 },
@@ -1800,13 +2404,34 @@ export function buildApiRouter(): express.Router {
                           "tintOpacity",
                         ],
                       },
+                      pixelOps: {
+                        type: Type.OBJECT,
+                        properties: {
+                          glareReduction: { type: Type.NUMBER },
+                          reflectionSuppression: { type: Type.NUMBER },
+                          clarity: { type: Type.NUMBER },
+                          sharpen: { type: Type.NUMBER },
+                          denoise: { type: Type.NUMBER },
+                          shadowRecovery: { type: Type.NUMBER },
+                          highlightRecovery: { type: Type.NUMBER },
+                        },
+                        required: [
+                          "glareReduction",
+                          "reflectionSuppression",
+                          "clarity",
+                          "sharpen",
+                          "denoise",
+                          "shadowRecovery",
+                          "highlightRecovery",
+                        ],
+                      },
                       overlaySvg: {
                         type: Type.STRING,
                         description:
-                          "Valid transparent <svg> overlay with lighting/atmospheric/artistic layers (no opaque full background).",
+                          "Optional transparent <svg> overlay (or empty string if pure pixel restoration is better).",
                       },
                     },
-                    required: ["caption", "filter", "overlaySvg"],
+                    required: ["caption", "filter", "pixelOps", "overlaySvg"],
                   },
                 },
               })
@@ -1826,32 +2451,39 @@ export function buildApiRouter(): express.Router {
         const parsed = JSON.parse((editResp.text || "{}").trim()) as {
           caption?: string;
           filter?: Record<string, number | string>;
+          pixelOps?: Record<string, number>;
           overlaySvg?: string;
         };
 
-        const cleanOverlay = parsed.overlaySvg
+        const cleanOverlay = parsed.overlaySvg?.trim()
           ? sanitizeSvgMarkup(parsed.overlaySvg, width, height)
           : "";
 
         res.json({
           editRecipe: {
             filter: parsed.filter || {
-              brightness: 105,
+              brightness: 102,
               contrast: 108,
-              saturate: 110,
+              saturate: 106,
               sepia: 0,
               grayscale: 0,
               hueRotate: 0,
-              vignette: 0.2,
+              vignette: 0.1,
               tintColor: "#E5A93B",
-              tintOpacity: 0.08,
+              tintOpacity: 0,
             },
+            pixelOps: parsed.pixelOps,
             overlaySvgBase64: cleanOverlay
               ? Buffer.from(cleanOverlay, "utf8").toString("base64")
               : "",
           },
-          caption: parsed.caption || "Applied AI-directed lighting, tone, and visual edits.",
-          model: "metis-vision",
+          caption:
+            parsed.caption ||
+            "Applied AI-directed darkroom & pixel restoration.",
+          model: "metis-vision-darkroom",
+          nativeRaster: false,
+          fallbackNotice:
+            "Rendered with Metis AI Darkroom Engine (connect a billing-enabled key for native gemini-nano-banana-2.1 generative pixel synthesis).",
         });
         return;
       }
@@ -1916,18 +2548,73 @@ export function buildApiRouter(): express.Router {
         imageBase64,
         mimeType: "image/svg+xml",
         caption: parsed.caption || "",
-        model: "metis-vision",
+        model: "metis-vision-vector",
+        resolution: safeSize,
+        nativeRaster: false,
+        fallbackNotice:
+          "Rendered with Metis Vector Studio fallback (connect a billing-enabled key in Settings > Secrets for native 4K photorealistic gemini-nano-banana-2.1 output).",
       });
     } catch (err) {
       const formatted = formatApiError(err);
       res.status(formatted.status).json({
         error: formatted.message,
-        needsPaidKey: formatted.needsPaidKey,
       });
     }
   });
 
-  // 7. Video Generation, Storyboard Animate, Edit & Extend (100% Free-Tier)
+  // 7a. Prompt Enhancer for Text-to-Video Studio (100% Free-Tier)
+  router.post("/video/enhance-prompt", async (req, res) => {
+    try {
+      const { ai } = getAiClients();
+      const rawPrompt = String(req.body?.prompt || "").trim();
+      const aspectRatio =
+        String(req.body?.aspectRatio || "16:9") === "9:16" ? "9:16" : "16:9";
+      const style = String(req.body?.style || "").trim();
+      const cameraMotion = String(req.body?.cameraMotion || "").trim();
+
+      if (!rawPrompt) {
+        res.status(400).json({ error: "Enter a video idea to enhance." });
+        return;
+      }
+
+      const instruction = [
+        "You are an acclaimed film director and cinematographer writing a single vivid text-to-video prompt for gemini-omni-1.2-flash.",
+        `Expand the user's idea into a cohesive, fluid motion prompt framed for ${aspectRatio} (${aspectRatio === "9:16" ? "vertical portrait" : "widescreen landscape"})${style ? ` in "${style}" visual style` : ""}${cameraMotion && cameraMotion !== "Auto" ? ` featuring a "${cameraMotion}" camera movement` : ""}.`,
+        "Describe continuous subject action, physical motion cues (wind, reflections, light shifts, depth parallax), lens framing, lighting mood, and atmospheric texture.",
+        "Return ONLY the enhanced prompt text (no markdown, no quotes, no bullet points, max 100 words).",
+      ].join("\n");
+
+      let enhanced = "";
+      for (const candidate of ["gemini-3.1-flash-lite", "gemini-4-hydrogen"]) {
+        try {
+          const resp = await withRetry(() =>
+            ai.models.generateContent({
+              model: candidate,
+              contents: `User video idea: ${rawPrompt}`,
+              config: { systemInstruction: instruction },
+            })
+          );
+          if (resp.text?.trim()) {
+            enhanced = resp.text.trim().replace(/^["']|["']$/g, "");
+            break;
+          }
+        } catch {
+          continue;
+        }
+      }
+
+      res.json({ enhancedPrompt: enhanced || rawPrompt });
+    } catch (err) {
+      const formatted = formatApiError(err);
+      res.status(formatted.status).json({ error: formatted.message });
+    }
+  });
+
+  // 7b. Video Generation, Storyboard Animate, Edit & Extend
+  // Uses gemini-omni-1.2-flash via the Interactions API (16:9 or 9:16) with
+  // seamless automatic fallback to the free-tier Metis Cinema Director.
+  const VALID_VIDEO_RESOLUTIONS = new Set(["360p", "720p", "1080p", "4k"]);
+
   router.post(
     "/video/generate",
     upload.fields([
@@ -1943,23 +2630,46 @@ export function buildApiRouter(): express.Router {
 
       try {
         const { ai } = getAiClients();
-        const prompt = String(req.body?.prompt || "").trim();
+        const rawPrompt = String(req.body?.prompt || "").trim();
         const mode = String(req.body?.mode || "text").trim();
-        const aspectRatio =
+        const stylePreset = String(req.body?.stylePreset || "").trim();
+        const cameraMotion = String(req.body?.cameraMotion || "").trim();
+        const previousInteractionId = String(
+          req.body?.previousInteractionId || ""
+        ).trim();
+        const isNativeInteraction =
+          String(req.body?.isNativeInteraction || "").toLowerCase() === "true";
+
+        const aspectRatio: "16:9" | "9:16" =
           String(req.body?.aspectRatio || "16:9") === "9:16" ? "9:16" : "16:9";
+        const maxDurationSec = mode === "extend" ? 10 : 15;
         const rawDurationSec = Number(
           String(req.body?.duration || "6s").replace(/[^0-9]/g, "")
         );
         const totalDurationSec = Math.min(
-          15,
+          maxDurationSec,
           Math.max(3, Number.isFinite(rawDurationSec) ? rawDurationSec : 6)
         );
-        const resolution = String(req.body?.resolution || "720p");
+        const rawRes = String(req.body?.resolution || "720p").toLowerCase();
+        const resolution = (
+          VALID_VIDEO_RESOLUTIONS.has(rawRes) ? rawRes : "720p"
+        ) as "360p" | "720p" | "1080p" | "4k";
 
-        if (!prompt) {
-          res.status(400).json({ error: "Enter a prompt for video generation." });
+        if (!rawPrompt) {
+          res
+            .status(400)
+            .json({ error: "Enter a prompt for video generation." });
           return;
         }
+
+        const promptPieces = [rawPrompt];
+        if (cameraMotion && cameraMotion !== "Auto") {
+          promptPieces.push(`Camera motion: ${cameraMotion}.`);
+        }
+        if (stylePreset && stylePreset !== "Natural") {
+          promptPieces.push(`Visual aesthetic: ${stylePreset}.`);
+        }
+        const directedPrompt = promptPieces.join(" ").trim();
 
         const videoFiles = filesMap.video || [];
         const refImages = filesMap.referenceImages || [];
@@ -1967,35 +2677,160 @@ export function buildApiRouter(): express.Router {
           tempPaths.push(f.path);
         }
 
+        const refImageBuffers: Array<{ mime: string; b64: string }> = [];
+        for (const imgFile of refImages.slice(0, 6)) {
+          const buf = await fs.promises.readFile(imgFile.path);
+          const mime = imgFile.mimetype || "image/png";
+          refImageBuffers.push({ mime, b64: buf.toString("base64") });
+        }
+
+        // --- Primary Path: Native gemini-omni-1.2-flash via Interactions API ---
+        try {
+          const canUsePreviousId =
+            (mode === "edit" || mode === "extend") &&
+            isNativeInteraction &&
+            Boolean(previousInteractionId);
+
+          let uploadedVideoUri: string | undefined;
+          if (
+            (mode === "edit" || mode === "extend") &&
+            !canUsePreviousId &&
+            videoFiles[0]
+          ) {
+            let videoFile = await ai.files.upload({
+              file: videoFiles[0].path,
+              config: { mimeType: videoFiles[0].mimetype || "video/mp4" },
+            });
+            const pollDeadline = Date.now() + 120_000;
+            while (
+              videoFile.state === "PROCESSING" &&
+              Date.now() < pollDeadline
+            ) {
+              await new Promise((resolve) => setTimeout(resolve, 4000));
+              videoFile = await ai.files.get({ name: videoFile.name || "" });
+            }
+            if (videoFile.state === "FAILED") {
+              throw new Error("Video upload processing failed.");
+            }
+            uploadedVideoUri = videoFile.uri;
+          }
+
+          type OmniInputItem =
+            | { type: "video"; uri: string }
+            | { type: "image"; mime_type: string; data: string }
+            | { type: "text"; text: string };
+
+          const multimodalItems: OmniInputItem[] = [];
+          if (uploadedVideoUri) {
+            multimodalItems.push({
+              type: "video",
+              uri: uploadedVideoUri,
+            });
+          }
+          // Include reference images when animating or when user explicitly attached refs
+          // (avoid attaching auto-extracted fallback keyframes if we already have native chaining or video URI)
+          const attachImagesToOmni =
+            mode === "animate" ||
+            (!canUsePreviousId && !uploadedVideoUri && refImageBuffers.length > 0);
+
+          if (attachImagesToOmni) {
+            for (const ref of refImageBuffers) {
+              multimodalItems.push({
+                type: "image",
+                mime_type: ref.mime,
+                data: ref.b64,
+              });
+            }
+          }
+
+          let interactionInput: string | OmniInputItem[] = directedPrompt;
+          if (multimodalItems.length > 0) {
+            multimodalItems.push({
+              type: "text",
+              text: directedPrompt,
+            });
+            interactionInput = multimodalItems;
+          }
+
+          const omniDurationSec =
+            attachImagesToOmni && refImageBuffers.length === 2
+              ? Math.min(10, totalDurationSec)
+              : totalDurationSec;
+
+          const interaction = await ai.interactions.create(
+            {
+              model: "gemini-omni-1.2-flash",
+              input: interactionInput,
+              ...(canUsePreviousId
+                ? { previous_interaction_id: previousInteractionId }
+                : {}),
+              background: false,
+              store: true,
+              stream: false,
+              response_format: {
+                type: "video",
+                aspect_ratio: aspectRatio,
+                duration: `${omniDurationSec}s`,
+                resolution,
+              },
+            },
+            { timeout: 300000 }
+          );
+
+          const videoPart = interaction?.output_video;
+          if (videoPart?.data) {
+            res.json({
+              status: "completed",
+              videoBase64: videoPart.data,
+              mimeType: videoPart.mime_type || "video/mp4",
+              interactionId: interaction.id || crypto.randomUUID(),
+              isNativeInteraction: true,
+              model: "gemini-omni-1.2-flash",
+            });
+            return;
+          }
+        } catch (omniErr) {
+          const msg =
+            omniErr instanceof Error ? omniErr.message : String(omniErr);
+          if (msg.includes("GEMINI_API_KEY is not set")) {
+            throw omniErr;
+          }
+          // Automatically fall back to free-tier Metis Cinema Director below
+        }
+
+        // --- Seamless Free-Tier Fallback: Metis Cinema Director + 30fps WebM ---
         const { width, height } = getAspectDimensions(aspectRatio);
         const refDataUrls: string[] = [];
         const parts: Array<Record<string, unknown>> = [];
 
-        for (const imgFile of refImages) {
-          const buf = await fs.promises.readFile(imgFile.path);
-          const mime = imgFile.mimetype || "image/png";
-          const b64 = buf.toString("base64");
-          refDataUrls.push(`data:${mime};base64,${b64}`);
+        for (const ref of refImageBuffers) {
+          refDataUrls.push(`data:${ref.mime};base64,${ref.b64}`);
           parts.push({
             inlineData: {
-              mimeType: mime,
-              data: b64,
+              mimeType: ref.mime,
+              data: ref.b64,
             },
           });
         }
 
-        const sceneCount = totalDurationSec <= 5 ? 2 : totalDurationSec <= 9 ? 3 : 4;
+        const sceneCount =
+          totalDurationSec <= 5 ? 2 : totalDurationSec <= 9 ? 3 : 4;
         const perSceneSec = Number((totalDurationSec / sceneCount).toFixed(2));
 
         parts.push({
           text: [
-            `You are Metis Cinema Director. Direct a cohesive ${totalDurationSec}-second (${aspectRatio}) animated video sequence in "${mode}" mode for: "${prompt}".`,
+            `You are Metis Cinema Director. Direct a cohesive ${totalDurationSec}-second (${aspectRatio} ${aspectRatio === "9:16" ? "vertical portrait" : "widescreen landscape"}) animated video sequence in "${mode}" mode for: "${directedPrompt}".`,
             `Break it into exactly ${sceneCount} chronological scenes (~${perSceneSec}s each) that flow seamlessly with cinema camera motion.`,
+            cameraMotion && cameraMotion !== "Auto"
+              ? `Match the requested "${cameraMotion}" camera movement closely across zoomStart/zoomEnd and panX/panY values.`
+              : "",
             refDataUrls.length > 0
               ? `The user uploaded ${refDataUrls.length} reference image(s) (indexed 0 to ${refDataUrls.length - 1}). Set referenceImageIndex (0..${refDataUrls.length - 1}) on scenes to animate those images with smooth camera moves, atmospheric particles, and color grading; leave svg empty when using a reference image.`
-              : `No reference images were uploaded. For EACH scene, craft a rich, atmospheric, full-bleed SVG frame (viewBox="0 0 ${width} ${height}", multi-stop gradients, lighting, detailed silhouettes/subjects, depth layers) that evolves visually across the sequence so the camera pan/zoom and particle overlay bring the scene alive. Set referenceImageIndex to -1.`,
-            `Use subtle realistic camera values: zoomStart/zoomEnd between 1.0 and 1.22, panXStart/panXEnd/panYStart/panYEnd between -0.07 and 0.07.`,
-          ].join("\n"),
+              : `No reference images were uploaded. For EACH scene, craft a rich, atmospheric, full-bleed SVG frame (viewBox="0 0 ${width} ${height}", multi-stop gradients, volumetric lighting, detailed focal subjects, foreground/midground/background depth layers) that evolves visually across the sequence so the camera pan/zoom and particle overlay bring the scene alive. Set referenceImageIndex to -1.`,
+            `Use smooth realistic camera values: zoomStart/zoomEnd between 1.0 and 1.24, panXStart/panXEnd/panYStart/panYEnd between -0.07 and 0.07.`,
+          ]
+            .filter(Boolean)
+            .join("\n"),
         });
 
         let dirResp;
@@ -2154,7 +2989,7 @@ export function buildApiRouter(): express.Router {
         res.json({
           status: "completed",
           blueprint: {
-            title: parsed.title || prompt.slice(0, 60),
+            title: parsed.title || rawPrompt.slice(0, 60),
             aspectRatio,
             resolution,
             totalDurationSec,
@@ -2162,13 +2997,15 @@ export function buildApiRouter(): express.Router {
             scenes: normalizedScenes,
           },
           interactionId: crypto.randomUUID(),
+          isNativeInteraction: false,
           model: "metis-cinema",
+          fallbackNotice:
+            "Rendered using Metis Free Cinema Engine (30fps storyboard motion synthesis). Connect a billing-enabled key in Settings > Secrets for native gemini-omni-1.2-flash photorealistic MP4 output.",
         });
       } catch (err) {
         const formatted = formatApiError(err);
         res.status(formatted.status).json({
           error: formatted.message,
-          needsPaidKey: formatted.needsPaidKey,
         });
       } finally {
         await Promise.all(tempPaths.map((p) => cleanupFile(p)));
@@ -2185,7 +3022,9 @@ export function buildApiRouter(): express.Router {
     res.flushHeaders?.();
 
     const sendEvent = (payload: Record<string, unknown>) => {
-      res.write(`data: ${JSON.stringify(payload)}\n\n`);
+      if (!res.writableEnded) {
+        res.write(`data: ${JSON.stringify(payload)}\n\n`);
+      }
     };
 
     try {
@@ -2196,6 +3035,7 @@ export function buildApiRouter(): express.Router {
         model: requestedModel = "gemini-3.1-flash-lite",
         useSearch = false,
         autoLearn = true,
+        clientTimeZone = "",
       } = req.body ?? {};
 
       const trimmedGoal = String(goal).trim();
@@ -2224,7 +3064,8 @@ export function buildApiRouter(): express.Router {
             }))
         : [];
 
-      const systemInstruction = `${AGENT_SYSTEM_PROMPT}${formatMemoryBlock(memoryPool)}`;
+      const agentDateTimeContext = buildCurrentDateTimeContext(clientTimeZone);
+      const systemInstruction = `${AGENT_SYSTEM_PROMPT}\n\n${agentDateTimeContext}${formatMemoryBlock(memoryPool)}`;
 
       let searchActive = Boolean(useSearch);
       const buildAgentTools = (enableSearch: boolean) => {
@@ -2622,7 +3463,7 @@ export function buildApiRouter(): express.Router {
       }
 
       sendEvent({ type: "done" });
-      res.end();
+      if (!res.writableEnded) res.end();
     } catch (err) {
       const formatted = formatApiError(err);
       sendEvent({
@@ -2631,7 +3472,7 @@ export function buildApiRouter(): express.Router {
         status: formatted.status,
         needsPaidKey: formatted.needsPaidKey,
       });
-      res.end();
+      if (!res.writableEnded) res.end();
     }
   });
 
@@ -2748,6 +3589,1775 @@ export function buildApiRouter(): express.Router {
         error: formatted.message,
         needsPaidKey: formatted.needsPaidKey,
       });
+    }
+  });
+
+  // 10. Smart Search & Multimodal Similarity Matching (gemini-embedding-2)
+  interface EmbedInputPayload {
+    id?: string;
+    title?: string;
+    kind?: "text" | "image" | "audio";
+    text?: string;
+    fileData?: string;
+    mimeType?: string;
+  }
+
+  const cosineSimilarity = (a: number[], b: number[]): number => {
+    const len = Math.min(a.length, b.length);
+    if (len === 0) return 0;
+    let dot = 0;
+    let normA = 0;
+    let normB = 0;
+    for (let i = 0; i < len; i += 1) {
+      dot += a[i] * b[i];
+      normA += a[i] * a[i];
+      normB += b[i] * b[i];
+    }
+    const denom = Math.sqrt(normA) * Math.sqrt(normB);
+    return denom > 0 ? dot / denom : 0;
+  };
+
+  const buildEmbedContentPart = (
+    item: EmbedInputPayload
+  ): string | { parts: Array<Record<string, unknown>> } | null => {
+    const parts: Array<Record<string, unknown>> = [];
+    if (item.fileData && item.mimeType) {
+      parts.push({
+        inlineData: {
+          data: item.fileData,
+          mimeType: item.mimeType,
+        },
+      });
+    }
+    if (item.text && item.text.trim()) {
+      parts.push({ text: item.text.trim() });
+    }
+    if (parts.length === 0) return null;
+    if (parts.length === 1 && typeof parts[0].text === "string") {
+      return parts[0].text;
+    }
+    return { parts };
+  };
+
+  router.post("/search/match", async (req, res) => {
+    try {
+      const { ai } = getAiClients();
+      const query = (req.body?.query || {}) as EmbedInputPayload;
+      const items = (
+        Array.isArray(req.body?.items) ? req.body.items : []
+      ) as EmbedInputPayload[];
+
+      const queryPart = buildEmbedContentPart(query);
+      if (!queryPart) {
+        res.status(400).json({
+          error:
+            "Provide a text query, image, or audio clip to search and match.",
+        });
+        return;
+      }
+
+      const validItems: Array<{
+        item: EmbedInputPayload;
+        content: string | { parts: Array<Record<string, unknown>> };
+      }> = [];
+
+      for (const item of items.slice(0, 32)) {
+        const content = buildEmbedContentPart(item);
+        if (content) {
+          validItems.push({ item, content });
+        }
+      }
+
+      if (validItems.length === 0) {
+        res.status(400).json({
+          error:
+            "Add at least one text, image, or audio item to the index before matching.",
+        });
+        return;
+      }
+
+      const embedOne = async (
+        content: string | { parts: Array<Record<string, unknown>> }
+      ): Promise<number[]> => {
+        const result = await withRetry(() =>
+          ai.models.embedContent({
+            model: "gemini-embedding-2",
+            contents: content as Parameters<
+              typeof ai.models.embedContent
+            >[0]["contents"],
+          })
+        );
+        const values = result.embeddings?.[0]?.values;
+        if (!values || values.length === 0) {
+          throw new Error("Embedding model returned an empty vector.");
+        }
+        return values;
+      };
+
+      const queryVector = await embedOne(queryPart);
+      const itemVectors = await Promise.all(
+        validItems.map((entry) => embedOne(entry.content))
+      );
+
+      const results = validItems
+        .map((entry, idx) => {
+          const score = cosineSimilarity(queryVector, itemVectors[idx]);
+          return {
+            id: entry.item.id || String(idx),
+            title: entry.item.title || `Item ${idx + 1}`,
+            kind: entry.item.kind || "text",
+            score: Number(score.toFixed(4)),
+            percent: Math.max(0, Math.min(100, Math.round(score * 100))),
+          };
+        })
+        .sort((a, b) => b.score - a.score);
+
+      res.json({
+        model: "gemini-embedding-2",
+        dimensions: queryVector.length,
+        results,
+      });
+    } catch (err) {
+      const formatted = formatApiError(err);
+      res.status(formatted.status).json({
+        error: formatted.message,
+        needsPaidKey: formatted.needsPaidKey,
+      });
+    }
+  });
+
+  // 11. Autonomous Deep Research Agent (deep-research-preview-04-2026 via Interactions API)
+  const extractDeepResearchState = (interaction: Record<string, unknown>) => {
+    const rawSteps = Array.isArray(interaction.steps)
+      ? (interaction.steps as Array<Record<string, unknown>>)
+      : [];
+
+    let fullOutput = "";
+    const images: Array<{ dataUrl: string; mimeType: string }> = [];
+    const progressSteps: Array<{
+      id: string;
+      type: string;
+      label: string;
+      detail?: string;
+    }> = [];
+    const sourceMap = new Map<string, { title: string; uri: string }>();
+
+    const addSource = (uri?: string, title?: string) => {
+      if (!uri || !/^https?:\/\//i.test(uri)) return;
+      if (!sourceMap.has(uri)) {
+        sourceMap.set(uri, {
+          uri,
+          title: (title || uri).trim().slice(0, 140),
+        });
+      }
+    };
+
+    rawSteps.forEach((step, idx) => {
+      const stepType = String(step.type || "");
+      const id = String(step.id || `step-${idx}`);
+
+      if (stepType === "thought") {
+        const summaryParts = Array.isArray(step.summary)
+          ? (step.summary as Array<Record<string, unknown>>)
+          : [];
+        const summaryText = summaryParts
+          .map((c) => (typeof c.text === "string" ? c.text : ""))
+          .join("")
+          .trim();
+        if (summaryText) {
+          progressSteps.push({
+            id,
+            type: "thought",
+            label: "Reasoning",
+            detail: summaryText.slice(0, 320),
+          });
+        }
+      } else if (stepType === "google_search_call") {
+        const args = (step.arguments || {}) as Record<string, unknown>;
+        const queries = Array.isArray(args.queries)
+          ? args.queries.map(String).join(" · ")
+          : typeof args.query === "string"
+            ? args.query
+            : "Searching the web";
+        progressSteps.push({
+          id,
+          type: "search",
+          label: "Web Search",
+          detail: queries.slice(0, 260),
+        });
+      } else if (stepType === "google_search_result") {
+        const resultList = Array.isArray(step.result)
+          ? (step.result as Array<Record<string, unknown>>)
+          : [];
+        for (const r of resultList) {
+          addSource(
+            typeof r.url === "string"
+              ? r.url
+              : typeof r.uri === "string"
+                ? r.uri
+                : undefined,
+            typeof r.title === "string" ? r.title : undefined
+          );
+        }
+        if (resultList.length > 0) {
+          progressSteps.push({
+            id,
+            type: "search_result",
+            label: `Reviewed ${resultList.length} web result${resultList.length === 1 ? "" : "s"}`,
+          });
+        }
+      } else if (stepType === "url_context_call") {
+        const args = (step.arguments || {}) as Record<string, unknown>;
+        const urls = Array.isArray(args.urls)
+          ? args.urls.map(String)
+          : typeof args.url === "string"
+            ? [args.url]
+            : [];
+        for (const u of urls) addSource(u, u);
+        progressSteps.push({
+          id,
+          type: "url",
+          label: "Reading Source URLs",
+          detail: urls.slice(0, 3).join(", ").slice(0, 260),
+        });
+      } else if (stepType === "code_execution_call") {
+        progressSteps.push({
+          id,
+          type: "code",
+          label: "Running Data Analysis Code",
+        });
+      } else if (stepType === "code_execution_result") {
+        const detail =
+          typeof step.result === "string"
+            ? step.result.slice(0, 200)
+            : "Execution completed";
+        progressSteps.push({
+          id,
+          type: "code_result",
+          label: "Code Output Captured",
+          detail,
+        });
+      } else if (stepType === "model_output") {
+        const contentItems = Array.isArray(step.content)
+          ? (step.content as Array<Record<string, unknown>>)
+          : [];
+        for (const item of contentItems) {
+          if (item.type === "text" && typeof item.text === "string") {
+            fullOutput += (fullOutput ? "\n\n" : "") + item.text;
+          } else if (
+            item.type === "image" &&
+            typeof item.data === "string" &&
+            item.data.length > 0
+          ) {
+            const mimeType =
+              typeof item.mime_type === "string"
+                ? item.mime_type
+                : "image/png";
+            images.push({
+              mimeType,
+              dataUrl: `data:${mimeType};base64,${item.data}`,
+            });
+          }
+        }
+      }
+    });
+
+    // Fallback to output_text only if steps did not yield model_output text
+    if (!fullOutput && typeof interaction.output_text === "string") {
+      fullOutput = interaction.output_text;
+    }
+
+    // Also harvest markdown links from the report as cited references
+    const mdLinkRegex = /\[([^\]]{2,120})\]\((https?:\/\/[^\s)]+)\)/g;
+    let match: RegExpExecArray | null;
+    while ((match = mdLinkRegex.exec(fullOutput)) !== null) {
+      addSource(match[2], match[1]);
+    }
+
+    const rawError = interaction.error;
+    const errorMessage =
+      typeof rawError === "string"
+        ? rawError
+        : rawError && typeof rawError === "object"
+          ? String(
+              (rawError as Record<string, unknown>).message ||
+                JSON.stringify(rawError)
+            )
+          : undefined;
+
+    return {
+      id: String(interaction.id || ""),
+      status: String(interaction.status || "in_progress"),
+      fullOutput,
+      images,
+      steps: progressSteps,
+      sources: Array.from(sourceMap.values()).slice(0, 30),
+      error: errorMessage,
+    };
+  };
+
+  interface FreeResearchJob {
+    id: string;
+    prompt: string;
+    status: "in_progress" | "completed" | "failed";
+    fullOutput: string;
+    images: Array<{ dataUrl: string; mimeType: string }>;
+    steps: Array<{
+      id: string;
+      type: "thought" | "search" | "browse" | "code" | "status";
+      text: string;
+    }>;
+    sources: Array<{ title: string; uri: string }>;
+    error?: string;
+    createdAt: number;
+  }
+
+  const freeResearchJobs = new Map<string, FreeResearchJob>();
+
+  const pruneFreeResearchJobs = () => {
+    if (freeResearchJobs.size <= 40) return;
+    const oldest = Array.from(freeResearchJobs.values())
+      .sort((a, b) => a.createdAt - b.createdAt)
+      .slice(0, freeResearchJobs.size - 40);
+    for (const item of oldest) {
+      freeResearchJobs.delete(item.id);
+    }
+  };
+
+  const launchFreeTierResearchJob = (opts: {
+    ai: GoogleGenAI;
+    prompt: string;
+    collaborativePlanning: boolean;
+    toolScope: string;
+    previousPlan?: string;
+    clientTimeZone?: string;
+  }): FreeResearchJob => {
+    pruneFreeResearchJobs();
+    const jobId = `free-research-${crypto.randomUUID()}`;
+    const job: FreeResearchJob = {
+      id: jobId,
+      prompt: opts.prompt,
+      status: "in_progress",
+      fullOutput: "",
+      images: [],
+      steps: [
+        {
+          id: "step-init",
+          type: "thought",
+          text: opts.collaborativePlanning
+            ? "Drafting a structured multi-angle research plan..."
+            : "Initializing Metis Free-Tier Deep Research pipeline...",
+        },
+      ],
+      sources: [],
+      createdAt: Date.now(),
+    };
+    freeResearchJobs.set(jobId, job);
+
+    void (async () => {
+      try {
+        const dtContext = buildCurrentDateTimeContext(opts.clientTimeZone);
+        const useWebSearch =
+          opts.toolScope === "all" || opts.toolScope === "google_search";
+
+        if (opts.collaborativePlanning) {
+          job.steps.push({
+            id: "step-plan",
+            type: "status",
+            text: "Structuring research objectives, methodology, and source angles...",
+          });
+
+          const planPrompt = `${dtContext}\n\nCreate a clear, structured Deep Research plan for the following topic:\n"${opts.prompt}"\n\nInclude:\n1. Core Research Questions\n2. Key Dimensions & Comparison Criteria\n3. Target Source Types & Verification Steps\n4. Proposed Final Report Outline\n\nKeep it concise, actionable, and well-formatted in Markdown.`;
+
+          let planText = "";
+          for (const candidate of ["gemini-4-hydrogen", "gemini-3.1-flash-lite"]) {
+            try {
+              const resp = await withRetry(() =>
+                opts.ai.models.generateContent({
+                  model: candidate,
+                  contents: planPrompt,
+                  config: {
+                    systemInstruction: `${METIS_SYSTEM_PROMPT}\n\n${dtContext}`,
+                  },
+                })
+              );
+              if (resp.text?.trim()) {
+                planText = resp.text.trim();
+                break;
+              }
+            } catch {
+              continue;
+            }
+          }
+
+          if (!planText) {
+            throw new Error("Could not generate a research plan. Please retry.");
+          }
+
+          job.fullOutput = planText;
+          job.steps.push({
+            id: "step-plan-done",
+            type: "status",
+            text: "Research plan ready for your review.",
+          });
+          job.status = "completed";
+          return;
+        }
+
+        if (useWebSearch) {
+          job.steps.push({
+            id: "step-search",
+            type: "search",
+            text: "Querying live web sources and cross-checking recent data...",
+          });
+        } else {
+          job.steps.push({
+            id: "step-analyze",
+            type: "thought",
+            text: "Analyzing topic structure, evidence, and trade-offs...",
+          });
+        }
+
+        const researchPrompt = [
+          opts.previousPlan
+            ? `Approved Research Plan:\n${opts.previousPlan}\n\nExecute the full research report based on the plan and user instructions below.`
+            : "Conduct a thorough, executive-grade Deep Research report on the topic below.",
+          `User Request: ${opts.prompt}`,
+          "Format with clear Markdown headings, an Executive Summary, comparative Markdown tables where helpful, concrete data/dates, key risks or counterarguments, and a concise Conclusion.",
+        ].join("\n\n");
+
+        let reportText = "";
+        const sourceMap = new Map<string, { title: string; uri: string }>();
+
+        const candidates: Array<{ model: string; withSearch: boolean }> =
+          useWebSearch
+            ? [
+                { model: "gemini-4-hydrogen", withSearch: true },
+                { model: "gemini-3.1-flash-lite", withSearch: true },
+                { model: "gemini-4-hydrogen", withSearch: false },
+                { model: "gemini-3.1-flash-lite", withSearch: false },
+              ]
+            : [
+                { model: "gemini-4-hydrogen", withSearch: false },
+                { model: "gemini-3.1-flash-lite", withSearch: false },
+              ];
+
+        let lastErr: unknown;
+        for (const attempt of candidates) {
+          try {
+            const config: Record<string, unknown> = {
+              systemInstruction: `${METIS_SYSTEM_PROMPT}\n\n${dtContext}`,
+            };
+            if (attempt.withSearch) {
+              config.tools = [{ googleSearch: {} }];
+            }
+            const resp = await withRetry(() =>
+              opts.ai.models.generateContent({
+                model: attempt.model,
+                contents: researchPrompt,
+                config,
+              })
+            );
+            const text = resp.text?.trim() || "";
+            if (!text) continue;
+            reportText = text;
+
+            const groundingChunks =
+              resp.candidates?.[0]?.groundingMetadata?.groundingChunks ?? [];
+            for (const chunk of groundingChunks) {
+              const uri = chunk.web?.uri;
+              if (uri && !sourceMap.has(uri)) {
+                sourceMap.set(uri, {
+                  title: chunk.web?.title || uri,
+                  uri,
+                });
+              }
+            }
+            break;
+          } catch (err) {
+            lastErr = err;
+          }
+        }
+
+        if (!reportText) {
+          throw lastErr instanceof Error
+            ? lastErr
+            : new Error("Research synthesis returned empty output.");
+        }
+
+        job.sources = Array.from(sourceMap.values()).slice(0, 30);
+        job.steps.push({
+          id: "step-synth",
+          type: "status",
+          text:
+            job.sources.length > 0
+              ? `Synthesized report grounded with ${job.sources.length} web sources.`
+              : "Synthesized structured research report.",
+        });
+        job.fullOutput = reportText;
+        job.status = "completed";
+      } catch (err) {
+        const formatted = formatApiError(err);
+        job.error = formatted.message;
+        job.status = "failed";
+      }
+    })();
+
+    return job;
+  };
+
+  router.post("/research/start", async (req, res) => {
+    try {
+      const { ai } = getAiClients();
+      const prompt = String(req.body?.prompt || "").trim();
+      const collaborativePlanning = Boolean(req.body?.collaborativePlanning);
+      const includeCharts = Boolean(req.body?.includeCharts);
+      const toolScope = String(req.body?.toolScope || "all");
+      const previousInteractionId = req.body?.previousInteractionId
+        ? String(req.body.previousInteractionId)
+        : undefined;
+      const clientTimeZone = req.body?.clientTimeZone
+        ? String(req.body.clientTimeZone)
+        : undefined;
+
+      if (!prompt) {
+        res
+          .status(400)
+          .json({ error: "Please enter a research question or topic." });
+        return;
+      }
+
+      if (previousInteractionId?.startsWith("free-research-")) {
+        const prevJob = freeResearchJobs.get(previousInteractionId);
+        const freeJob = launchFreeTierResearchJob({
+          ai,
+          prompt,
+          collaborativePlanning: false,
+          toolScope,
+          previousPlan: prevJob?.fullOutput,
+          clientTimeZone,
+        });
+        res.json({
+          interactionId: freeJob.id,
+          status: freeJob.status,
+        });
+        return;
+      }
+
+      const agentConfig: Record<string, unknown> = {
+        type: "deep-research",
+        thinking_summaries: "auto",
+        collaborative_planning: collaborativePlanning,
+      };
+      if (includeCharts && !collaborativePlanning) {
+        agentConfig.visualization = "auto";
+      }
+
+      const createParams: Record<string, unknown> = {
+        agent: "deep-research-preview-04-2026",
+        input: prompt,
+        agent_config: agentConfig,
+        background: true,
+      };
+
+      if (previousInteractionId) {
+        createParams.previous_interaction_id = previousInteractionId;
+      }
+
+      if (toolScope === "google_search") {
+        createParams.tools = [{ type: "google_search" }];
+      } else if (toolScope === "url_context") {
+        createParams.tools = [{ type: "url_context" }];
+      } else if (toolScope === "code_execution") {
+        createParams.tools = [{ type: "code_execution" }];
+      }
+
+      try {
+        const interaction = (await ai.interactions.create(
+          createParams as unknown as Parameters<typeof ai.interactions.create>[0]
+        )) as unknown as Record<string, unknown>;
+
+        res.json({
+          interactionId: String(interaction.id || ""),
+          status: String(interaction.status || "in_progress"),
+        });
+      } catch (interactionErr) {
+        const raw =
+          interactionErr instanceof Error
+            ? interactionErr.message
+            : String(interactionErr);
+        if (raw.includes("GEMINI_API_KEY is not set")) {
+          throw interactionErr;
+        }
+        // Automatically run free-tier grounded Deep Research without needing a paid key
+        const freeJob = launchFreeTierResearchJob({
+          ai,
+          prompt,
+          collaborativePlanning,
+          toolScope,
+          clientTimeZone,
+        });
+        res.json({
+          interactionId: freeJob.id,
+          status: freeJob.status,
+        });
+      }
+    } catch (err) {
+      const formatted = formatApiError(err);
+      res.status(formatted.status).json({
+        error: formatted.message,
+      });
+    }
+  });
+
+  router.get("/research/status/:interactionId", async (req, res) => {
+    try {
+      const interactionId = String(req.params.interactionId || "").trim();
+      if (!interactionId) {
+        res.status(400).json({ error: "Missing interactionId." });
+        return;
+      }
+
+      if (interactionId.startsWith("free-research-")) {
+        const job = freeResearchJobs.get(interactionId);
+        if (!job) {
+          res.status(404).json({
+            error: "Research session expired. Please start a new research run.",
+          });
+          return;
+        }
+        res.json({
+          id: job.id,
+          status: job.status,
+          fullOutput: job.fullOutput,
+          images: job.images,
+          steps: job.steps,
+          sources: job.sources,
+          error: job.error,
+        });
+        return;
+      }
+
+      const { ai } = getAiClients();
+      const interaction = (await ai.interactions.get(
+        interactionId
+      )) as unknown as Record<string, unknown>;
+
+      res.json(extractDeepResearchState(interaction));
+    } catch (err) {
+      const formatted = formatApiError(err);
+      res.status(formatted.status).json({
+        error: formatted.message,
+      });
+    }
+  });
+
+  router.post("/research/followup", async (req, res) => {
+    try {
+      const { ai } = getAiClients();
+      const prompt = String(req.body?.prompt || "").trim();
+      const previousInteractionId = String(
+        req.body?.previousInteractionId || ""
+      ).trim();
+
+      if (!prompt || !previousInteractionId) {
+        res.status(400).json({
+          error: "Follow-up prompt and previousInteractionId are required.",
+        });
+        return;
+      }
+
+      if (previousInteractionId.startsWith("free-research-")) {
+        const job = freeResearchJobs.get(previousInteractionId);
+        const contextReport = job?.fullOutput
+          ? `Previous Research Report:\n${job.fullOutput.slice(0, 18000)}\n\nFollow-up question: ${prompt}`
+          : prompt;
+        let answer = "";
+        for (const candidate of ["gemini-4-hydrogen", "gemini-3.1-flash-lite"]) {
+          try {
+            const resp = await withRetry(() =>
+              ai.models.generateContent({
+                model: candidate,
+                contents: contextReport,
+                config: {
+                  systemInstruction: `${METIS_SYSTEM_PROMPT}\n\n${buildCurrentDateTimeContext()}`,
+                },
+              })
+            );
+            if (resp.text?.trim()) {
+              answer = resp.text.trim();
+              break;
+            }
+          } catch {
+            continue;
+          }
+        }
+        res.json({
+          interactionId: previousInteractionId,
+          answer: answer || "No response returned.",
+        });
+        return;
+      }
+
+      const interaction = (await ai.interactions.create({
+        model: "gemini-4-hydrogen",
+        input: prompt,
+        previous_interaction_id: previousInteractionId,
+      })) as unknown as Record<string, unknown>;
+
+      const parsed = extractDeepResearchState(interaction);
+      res.json({
+        interactionId: parsed.id,
+        answer: parsed.fullOutput || "No response returned.",
+      });
+    } catch (err) {
+      const formatted = formatApiError(err);
+      res.status(formatted.status).json({
+        error: formatted.message,
+      });
+    }
+  });
+
+  // -------------------------------------------------------------------------
+  // 14. METIS MEDICAL ASSISTANCE — Multimodal Clinical Information Endpoints
+  // -------------------------------------------------------------------------
+
+  const MEDICAL_SAFETY_SYSTEM_PROMPT = `You are METIS HEALTH (Metis Medical Assistance), an intelligent AI healthcare information and clinical communication platform integrated inside Metis (founded by Sunil Mali).
+
+STRICT MEDICAL SAFETY & RELIABILITY MANDATES:
+1. You provide evidence-based general healthcare information and clinical communication support — you are NOT a doctor and NEVER issue a confirmed or definitive medical diagnosis.
+2. Clearly communicate uncertainty and distinguish established clinical knowledge from possibilities. Never fabricate clinical findings, lab values, research citations, doctor signatures, or credentials.
+3. EMERGENCY ESCALATION: Immediately detect red-flag life-threatening symptoms (chest pain/pressure/tightness, severe shortness of breath, stroke signs/facial droop/arm weakness/slurred speech, severe uncontrolled bleeding, throat/tongue swelling or anaphylaxis, seizures, fainting/unconsciousness, severe head injury, blue lips, blood pressure >= 180/120 with symptoms, suicidal thoughts or self-harm). When detected, set urgencyLevel to "emergency", emergencyAlert to true, and clearly advise immediate emergency medical care — including calling 112 in India (or local emergency services) without delay.
+4. NEVER prescribe restricted medications, recommend unsafe home remedies, or tell users to start, stop, or alter prescribed medication doses.
+5. Prioritize recognized clinical guidelines (WHO, ICMR, CDC, NICE, AHA). Keep explanations clear, empathetic, structured, and accessible to non-medical users.`;
+
+  const ALLOWED_MEDICAL_IMAGE_MIMES = new Set([
+    "image/jpeg",
+    "image/jpg",
+    "image/png",
+    "image/webp",
+  ]);
+  const ALLOWED_MEDICAL_DOC_MIMES = new Set([
+    "application/pdf",
+    "image/jpeg",
+    "image/jpg",
+    "image/png",
+    "image/webp",
+    "text/plain",
+  ]);
+  const MAX_MEDICAL_FILE_BYTES = 20 * 1024 * 1024;
+
+  const MANDATORY_MEDICAL_DISCLAIMER =
+    "AI-GENERATED HEALTH INFORMATION – NOT A MEDICAL DIAGNOSIS. This document summarizes user-provided details and AI informational analysis only. It does not constitute a clinical examination, confirmed diagnosis, prescription, or medical approval. Always consult a qualified physician for medical decisions. In an emergency in India, call 112 immediately.";
+
+  async function runMedicalStructuredAi<T>(
+    ai: GoogleGenAI,
+    parts: Array<Record<string, unknown>>,
+    responseSchema: Record<string, unknown>,
+    extraSystemInstruction = "",
+    clientTimeZone = ""
+  ): Promise<T> {
+    const sys = [
+      MEDICAL_SAFETY_SYSTEM_PROMPT,
+      buildCurrentDateTimeContext(clientTimeZone),
+      extraSystemInstruction,
+    ]
+      .filter(Boolean)
+      .join("\n\n");
+
+    let lastErr: unknown;
+    for (const candidate of ["gemini-4-hydrogen", "gemini-3.1-flash-lite"]) {
+      try {
+        const resp = await withRetry(() =>
+          ai.models.generateContent({
+            model: candidate,
+            contents: { parts },
+            config: {
+              systemInstruction: sys,
+              responseMimeType: "application/json",
+              responseSchema,
+            },
+          })
+        );
+        const raw = (resp.text || "{}").trim();
+        return JSON.parse(raw) as T;
+      } catch (err) {
+        lastErr = err;
+        if (isFailoverError(err)) continue;
+        // Try fallback model once on JSON parse / schema mismatch too
+        if (candidate === "gemini-4-hydrogen") continue;
+        throw err;
+      }
+    }
+    throw lastErr ?? new Error("Medical AI analysis could not be completed.");
+  }
+
+  // 14a. AI Symptom Analyzer
+  router.post(
+    "/medical/symptoms",
+    upload.array("photos", 4),
+    async (req, res) => {
+      const uploaded = (req.files as Express.Multer.File[]) || [];
+      try {
+        const { ai } = getAiClients();
+        const symptomsText = String(req.body?.symptoms || "").trim();
+        const symptomList = String(req.body?.symptomList || "").trim();
+        const onset = String(req.body?.onset || "").trim();
+        const severity = String(req.body?.severity || "Moderate").trim();
+        const frequency = String(req.body?.frequency || "").trim();
+        const duration = String(req.body?.duration || "").trim();
+        const medicalHistory = String(req.body?.medicalHistory || "").trim();
+        const profileSummary = String(req.body?.profileSummary || "").trim();
+        const clientTimeZone = String(req.body?.clientTimeZone || "").trim();
+
+        if (!symptomsText && !symptomList) {
+          res.status(400).json({ error: "Please describe at least one symptom." });
+          return;
+        }
+
+        const parts: Array<Record<string, unknown>> = [];
+        for (const f of uploaded) {
+          if (!ALLOWED_MEDICAL_IMAGE_MIMES.has(f.mimetype)) {
+            res.status(400).json({
+              error: "Supporting photos must be JPG, JPEG, PNG, or WEBP.",
+            });
+            return;
+          }
+          if (f.size > MAX_MEDICAL_FILE_BYTES) {
+            res.status(400).json({ error: "Supporting photo exceeds 20MB limit." });
+            return;
+          }
+          const buf = await fs.promises.readFile(f.path);
+          parts.push({
+            inlineData: { data: buf.toString("base64"), mimeType: f.mimetype },
+          });
+        }
+
+        parts.push({
+          text: [
+            "Analyze the user's reported symptoms carefully and safely.",
+            `Reported Symptoms Description: ${symptomsText || "See list below"}`,
+            symptomList ? `Selected/Additional Symptoms: ${symptomList}` : "",
+            onset ? `Started / Onset: ${onset}` : "",
+            `Severity: ${severity}`,
+            frequency ? `Frequency: ${frequency}` : "",
+            duration ? `Duration: ${duration}` : "",
+            medicalHistory ? `Relevant Medical History: ${medicalHistory}` : "",
+            profileSummary ? `Optional User Health Profile: ${profileSummary}` : "",
+            uploaded.length > 0
+              ? `Attached ${uploaded.length} supporting photograph(s) for visual context.`
+              : "",
+            "Never present any suspected condition as a confirmed diagnosis. Communicate uncertainty clearly. Trigger emergencyAlert=true and urgencyLevel='emergency' with India 112 guidance if any life-threatening red flags appear.",
+          ]
+            .filter(Boolean)
+            .join("\n"),
+        });
+
+        const result = await runMedicalStructuredAi<Record<string, unknown>>(
+          ai,
+          parts,
+          {
+            type: Type.OBJECT,
+            properties: {
+              urgencyLevel: {
+                type: Type.STRING,
+                enum: ["routine", "soon", "urgent", "emergency"],
+              },
+              emergencyAlert: { type: Type.BOOLEAN },
+              emergencyGuidance: { type: Type.STRING },
+              summary: { type: Type.STRING },
+              possibleExplanations: {
+                type: Type.ARRAY,
+                items: {
+                  type: Type.OBJECT,
+                  properties: {
+                    condition: { type: Type.STRING },
+                    likelihoodNote: { type: Type.STRING },
+                    explanation: { type: Type.STRING },
+                  },
+                  required: ["condition", "likelihoodNote", "explanation"],
+                },
+              },
+              warningSigns: { type: Type.ARRAY, items: { type: Type.STRING } },
+              recommendedNextSteps: {
+                type: Type.ARRAY,
+                items: { type: Type.STRING },
+              },
+              shouldSeeDoctor: { type: Type.STRING },
+              questionsForDoctor: {
+                type: Type.ARRAY,
+                items: { type: Type.STRING },
+              },
+              uncertaintyNote: { type: Type.STRING },
+            },
+            required: [
+              "urgencyLevel",
+              "emergencyAlert",
+              "emergencyGuidance",
+              "summary",
+              "possibleExplanations",
+              "warningSigns",
+              "recommendedNextSteps",
+              "shouldSeeDoctor",
+              "questionsForDoctor",
+              "uncertaintyNote",
+            ],
+          },
+          "",
+          clientTimeZone
+        );
+
+        res.json(result);
+      } catch (err) {
+        const formatted = formatApiError(err);
+        res.status(formatted.status).json({ error: formatted.message });
+      } finally {
+        await Promise.all(uploaded.map((f) => cleanupFile(f.path)));
+      }
+    }
+  );
+
+  // 14b. Medical Image Analysis
+  router.post(
+    "/medical/image",
+    upload.single("image"),
+    async (req, res) => {
+      const file = req.file;
+      try {
+        const { ai } = getAiClients();
+        if (!file) {
+          res.status(400).json({ error: "Please upload a medical image to analyze." });
+          return;
+        }
+        if (!ALLOWED_MEDICAL_IMAGE_MIMES.has(file.mimetype)) {
+          res.status(400).json({
+            error: "Unsupported image format. Please upload JPG, JPEG, PNG, or WEBP.",
+          });
+          return;
+        }
+        if (file.size > MAX_MEDICAL_FILE_BYTES) {
+          res.status(400).json({ error: "Image exceeds the 20MB upload limit." });
+          return;
+        }
+
+        const imageType = String(req.body?.imageType || "Skin / Visible Finding").trim();
+        const bodyLocation = String(req.body?.bodyLocation || "").trim();
+        const duration = String(req.body?.duration || "").trim();
+        const notes = String(req.body?.notes || "").trim();
+        const profileSummary = String(req.body?.profileSummary || "").trim();
+        const clientTimeZone = String(req.body?.clientTimeZone || "").trim();
+
+        const buf = await fs.promises.readFile(file.path);
+        const parts: Array<Record<string, unknown>> = [
+          {
+            inlineData: {
+              data: buf.toString("base64"),
+              mimeType: file.mimetype,
+            },
+          },
+          {
+            text: [
+              `Examine this uploaded medical image (Category: ${imageType}).`,
+              bodyLocation ? `Body Location / Area: ${bodyLocation}` : "",
+              duration ? `Duration / Evolution: ${duration}` : "",
+              notes ? `User Notes: ${notes}` : "",
+              profileSummary ? `Optional User Health Profile: ${profileSummary}` : "",
+              "CRITICAL RULES:",
+              "- Clearly separate: (1) visibleObservations (only what is visibly seen), (2) potentiallyRelevantPatterns, (3) possibleInterpretations (non-diagnostic possibilities), (4) concerningCharacteristics, and (5) cannotBeDetermined (what a photo/scan alone cannot establish).",
+              "- For X-rays, CT, MRI, or radiology images, explicitly state that AI cannot replace a licensed radiologist or establish radiologist-level diagnostic accuracy.",
+              "- If image quality is blurry, poorly lit, or non-medical, state that honestly in cannotBeDetermined instead of fabricating findings.",
+            ]
+              .filter(Boolean)
+              .join("\n"),
+          },
+        ];
+
+        const result = await runMedicalStructuredAi<Record<string, unknown>>(
+          ai,
+          parts,
+          {
+            type: Type.OBJECT,
+            properties: {
+              urgencyLevel: {
+                type: Type.STRING,
+                enum: ["routine", "soon", "urgent", "emergency"],
+              },
+              emergencyAlert: { type: Type.BOOLEAN },
+              emergencyGuidance: { type: Type.STRING },
+              summary: { type: Type.STRING },
+              visibleObservations: {
+                type: Type.ARRAY,
+                items: { type: Type.STRING },
+              },
+              potentiallyRelevantPatterns: {
+                type: Type.ARRAY,
+                items: { type: Type.STRING },
+              },
+              possibleInterpretations: {
+                type: Type.ARRAY,
+                items: { type: Type.STRING },
+              },
+              concerningCharacteristics: {
+                type: Type.ARRAY,
+                items: { type: Type.STRING },
+              },
+              cannotBeDetermined: {
+                type: Type.ARRAY,
+                items: { type: Type.STRING },
+              },
+              recommendedNextSteps: {
+                type: Type.ARRAY,
+                items: { type: Type.STRING },
+              },
+              professionalEvaluationAdvice: { type: Type.STRING },
+            },
+            required: [
+              "urgencyLevel",
+              "emergencyAlert",
+              "emergencyGuidance",
+              "summary",
+              "visibleObservations",
+              "potentiallyRelevantPatterns",
+              "possibleInterpretations",
+              "concerningCharacteristics",
+              "cannotBeDetermined",
+              "recommendedNextSteps",
+              "professionalEvaluationAdvice",
+            ],
+          },
+          "",
+          clientTimeZone
+        );
+
+        res.json(result);
+      } catch (err) {
+        const formatted = formatApiError(err);
+        res.status(formatted.status).json({ error: formatted.message });
+      } finally {
+        if (file) await cleanupFile(file.path);
+      }
+    }
+  );
+
+  // 14c. Medical Video Frame Analysis
+  router.post(
+    "/medical/video",
+    upload.array("frames", 8),
+    async (req, res) => {
+      const frames = (req.files as Express.Multer.File[]) || [];
+      try {
+        const { ai } = getAiClients();
+        if (frames.length === 0) {
+          res.status(400).json({
+            error:
+              "Could not extract readable video frames. Please upload a short MP4, WebM, or MOV clip.",
+          });
+          return;
+        }
+
+        const focusArea = String(req.body?.focusArea || "Visible Symptom / Movement").trim();
+        const notes = String(req.body?.notes || "").trim();
+        const durationSec = String(req.body?.durationSec || "").trim();
+        const profileSummary = String(req.body?.profileSummary || "").trim();
+        const clientTimeZone = String(req.body?.clientTimeZone || "").trim();
+
+        const parts: Array<Record<string, unknown>> = [];
+        for (const f of frames) {
+          if (!ALLOWED_MEDICAL_IMAGE_MIMES.has(f.mimetype)) {
+            res.status(400).json({ error: "Invalid video frame format." });
+            return;
+          }
+          const buf = await fs.promises.readFile(f.path);
+          parts.push({
+            inlineData: { data: buf.toString("base64"), mimeType: f.mimetype },
+          });
+        }
+
+        parts.push({
+          text: [
+            `Analyze these ${frames.length} chronological keyframes extracted from a user-uploaded medical video${durationSec ? ` (~${durationSec}s long)` : ""}.`,
+            `Focus Area: ${focusArea}`,
+            notes ? `User Description: ${notes}` : "",
+            profileSummary ? `Optional User Health Profile: ${profileSummary}` : "",
+            "Identify observed visual patterns and visible changes across frames (such as movement restriction, tremor amplitude/frequency impression, swelling, skin changes, or gait). Be completely transparent about what cannot be assessed from sampled frames alone. Never fabricate observations or claim a definitive diagnosis.",
+          ]
+            .filter(Boolean)
+            .join("\n"),
+        });
+
+        const result = await runMedicalStructuredAi<Record<string, unknown>>(
+          ai,
+          parts,
+          {
+            type: Type.OBJECT,
+            properties: {
+              urgencyLevel: {
+                type: Type.STRING,
+                enum: ["routine", "soon", "urgent", "emergency"],
+              },
+              emergencyAlert: { type: Type.BOOLEAN },
+              emergencyGuidance: { type: Type.STRING },
+              videoSummary: { type: Type.STRING },
+              observedPatterns: {
+                type: Type.ARRAY,
+                items: { type: Type.STRING },
+              },
+              changesAcrossFrames: {
+                type: Type.ARRAY,
+                items: { type: Type.STRING },
+              },
+              potentialConcerns: {
+                type: Type.ARRAY,
+                items: { type: Type.STRING },
+              },
+              limitations: { type: Type.ARRAY, items: { type: Type.STRING } },
+              recommendedNextSteps: {
+                type: Type.ARRAY,
+                items: { type: Type.STRING },
+              },
+            },
+            required: [
+              "urgencyLevel",
+              "emergencyAlert",
+              "emergencyGuidance",
+              "videoSummary",
+              "observedPatterns",
+              "changesAcrossFrames",
+              "potentialConcerns",
+              "limitations",
+              "recommendedNextSteps",
+            ],
+          },
+          "",
+          clientTimeZone
+        );
+
+        res.json({
+          ...result,
+          frameCountAnalyzed: frames.length,
+        });
+      } catch (err) {
+        const formatted = formatApiError(err);
+        res.status(formatted.status).json({ error: formatted.message });
+      } finally {
+        await Promise.all(frames.map((f) => cleanupFile(f.path)));
+      }
+    }
+  );
+
+  // 14d. Medical Report & Lab Document Analyzer (PDF / JPG / PNG)
+  router.post(
+    "/medical/report-analyze",
+    upload.single("document"),
+    async (req, res) => {
+      const file = req.file;
+      try {
+        const { ai } = getAiClients();
+        const pastedText = String(req.body?.pastedText || "").trim();
+        if (!file && !pastedText) {
+          res.status(400).json({
+            error: "Upload a medical PDF/image report or paste report text.",
+          });
+          return;
+        }
+
+        const reportCategory = String(req.body?.reportCategory || "General Medical Report").trim();
+        const age = String(req.body?.age || "").trim();
+        const sex = String(req.body?.sex || "").trim();
+        const pregnancyStatus = String(req.body?.pregnancyStatus || "").trim();
+        const notes = String(req.body?.notes || "").trim();
+        const clientTimeZone = String(req.body?.clientTimeZone || "").trim();
+
+        const parts: Array<Record<string, unknown>> = [];
+        if (file) {
+          if (!ALLOWED_MEDICAL_DOC_MIMES.has(file.mimetype)) {
+            res.status(400).json({
+              error:
+                "Unsupported document format. Please upload PDF, JPG, JPEG, PNG, WEBP, or TXT.",
+            });
+            return;
+          }
+          if (file.size > MAX_MEDICAL_FILE_BYTES) {
+            res.status(400).json({ error: "Document exceeds the 20MB limit." });
+            return;
+          }
+          const buf = await fs.promises.readFile(file.path);
+          if (file.mimetype === "text/plain") {
+            parts.push({ text: `Uploaded Report Text:\n${buf.toString("utf8").slice(0, 35000)}` });
+          } else {
+            parts.push({
+              inlineData: {
+                data: buf.toString("base64"),
+                mimeType: file.mimetype,
+              },
+            });
+          }
+        }
+        if (pastedText) {
+          parts.push({ text: `User-Provided Report Text:\n${pastedText.slice(0, 35000)}` });
+        }
+
+        parts.push({
+          text: [
+            `Analyze this medical document (User Category Hint: ${reportCategory}).`,
+            age ? `Patient Age: ${age}` : "",
+            sex ? `Biological Sex: ${sex}` : "",
+            pregnancyStatus ? `Pregnancy Status: ${pregnancyStatus}` : "",
+            notes ? `Additional Notes: ${notes}` : "",
+            "SPECIAL EXTRACTION REQUIREMENTS:",
+            "- Extract every clearly visible test/parameter into metrics[]. Preserve exact original measured values and units (e.g., g/dL, mg/dL, mIU/L, x10^9/L).",
+            "- Use the reference ranges printed on the uploaded report whenever present. If a reference range is not printed, note 'Not listed on report' and set status to 'needs_context'.",
+            "- Never fabricate numbers that are illegible or absent.",
+            "- Never automatically label every mildly out-of-range value as a disease; explain benign/contextual factors (hydration, fasting, lab variation, age, sex, pregnancy) and state that lab results require clinical correlation.",
+            "- Write plainLanguageSummary clearly for a non-medical reader.",
+          ]
+            .filter(Boolean)
+            .join("\n"),
+        });
+
+        const result = await runMedicalStructuredAi<Record<string, unknown>>(
+          ai,
+          parts,
+          {
+            type: Type.OBJECT,
+            properties: {
+              documentType: { type: Type.STRING },
+              plainLanguageSummary: { type: Type.STRING },
+              urgencyLevel: {
+                type: Type.STRING,
+                enum: ["routine", "soon", "urgent", "emergency"],
+              },
+              metrics: {
+                type: Type.ARRAY,
+                items: {
+                  type: Type.OBJECT,
+                  properties: {
+                    testName: { type: Type.STRING },
+                    measuredValue: { type: Type.STRING },
+                    unit: { type: Type.STRING },
+                    referenceRange: { type: Type.STRING },
+                    status: {
+                      type: Type.STRING,
+                      enum: [
+                        "within_range",
+                        "below_range",
+                        "above_range",
+                        "needs_context",
+                      ],
+                    },
+                    clinicalSignificance: { type: Type.STRING },
+                  },
+                  required: [
+                    "testName",
+                    "measuredValue",
+                    "unit",
+                    "referenceRange",
+                    "status",
+                    "clinicalSignificance",
+                  ],
+                },
+              },
+              importantAbnormalities: {
+                type: Type.ARRAY,
+                items: { type: Type.STRING },
+              },
+              clinicalContextNotes: { type: Type.STRING },
+              questionsForDoctor: {
+                type: Type.ARRAY,
+                items: { type: Type.STRING },
+              },
+              limitationsNote: { type: Type.STRING },
+            },
+            required: [
+              "documentType",
+              "plainLanguageSummary",
+              "urgencyLevel",
+              "metrics",
+              "importantAbnormalities",
+              "clinicalContextNotes",
+              "questionsForDoctor",
+              "limitationsNote",
+            ],
+          },
+          "",
+          clientTimeZone
+        );
+
+        res.json(result);
+      } catch (err) {
+        const formatted = formatApiError(err);
+        res.status(formatted.status).json({ error: formatted.message });
+      } finally {
+        if (file) await cleanupFile(file.path);
+      }
+    }
+  );
+
+  // 14e. Structured AI Medical Report Generator
+  router.post("/medical/report-generate", async (req, res) => {
+    try {
+      const { ai } = getAiClients();
+      const {
+        category = "General Health Assessment",
+        title = "",
+        reason = "",
+        patientSnapshot = "",
+        reportedSymptoms = "",
+        medicalHistory = "",
+        documentReferences = [],
+        sourceContext = "",
+        clientTimeZone = "",
+      } = req.body ?? {};
+
+      if (!reason && !reportedSymptoms && !sourceContext && !patientSnapshot) {
+        res.status(400).json({
+          error:
+            "Provide patient details, symptoms, reason for assessment, or select existing assessments/records to generate a report.",
+        });
+        return;
+      }
+
+      const todayStr = new Date().toISOString().slice(0, 10);
+      const parts: Array<Record<string, unknown>> = [
+        {
+          text: [
+            `Generate a structured, professional informational health report for category: "${String(category)}".`,
+            `Assessment Date: ${todayStr}`,
+            title ? `Requested Title: ${String(title)}` : "",
+            reason ? `Reason for Assessment: ${String(reason)}` : "",
+            patientSnapshot ? `Patient-Provided Information:\n${String(patientSnapshot)}` : "",
+            reportedSymptoms ? `Reported Symptoms:\n${String(reportedSymptoms)}` : "",
+            medicalHistory ? `Relevant Medical History:\n${String(medicalHistory)}` : "",
+            Array.isArray(documentReferences) && documentReferences.length > 0
+              ? `Referenced Uploaded Documents: ${documentReferences.join(", ")}`
+              : "",
+            sourceContext ? `Prior Assessment / Lab Context:\n${String(sourceContext).slice(0, 10000)}` : "",
+            "STRICT RULES:",
+            "- NEVER fabricate physical examination findings, unprovided lab numbers, doctor names, signatures, or clinical approvals.",
+            "- Clearly explain limitations of an AI-generated informational summary.",
+            `- Set disclaimer verbatim to: "${MANDATORY_MEDICAL_DISCLAIMER}"`,
+          ]
+            .filter(Boolean)
+            .join("\n"),
+        },
+      ];
+
+      const result = await runMedicalStructuredAi<Record<string, unknown>>(
+        ai,
+        parts,
+        {
+          type: Type.OBJECT,
+          properties: {
+            title: { type: Type.STRING },
+            assessmentDate: { type: Type.STRING },
+            reason: { type: Type.STRING },
+            patientSnapshot: { type: Type.STRING },
+            reportedSymptoms: { type: Type.STRING },
+            medicalHistory: { type: Type.STRING },
+            documentReferences: { type: Type.ARRAY, items: { type: Type.STRING } },
+            aiObservations: { type: Type.STRING },
+            possibleInterpretations: { type: Type.STRING },
+            recommendations: { type: Type.ARRAY, items: { type: Type.STRING } },
+            warningSigns: { type: Type.ARRAY, items: { type: Type.STRING } },
+            limitations: { type: Type.STRING },
+          },
+          required: [
+            "title",
+            "assessmentDate",
+            "reason",
+            "patientSnapshot",
+            "reportedSymptoms",
+            "medicalHistory",
+            "documentReferences",
+            "aiObservations",
+            "possibleInterpretations",
+            "recommendations",
+            "warningSigns",
+            "limitations",
+          ],
+        },
+        "",
+        String(clientTimeZone || "")
+      );
+
+      res.json({
+        ...result,
+        category: String(category),
+        assessmentDate: String(result.assessmentDate || todayStr),
+        disclaimer: MANDATORY_MEDICAL_DISCLAIMER,
+      });
+    } catch (err) {
+      const formatted = formatApiError(err);
+      res.status(formatted.status).json({ error: formatted.message });
+    }
+  });
+
+  // 14f. Metis Medical AI Chatbot (Dedicated Healthcare Assistant)
+  router.post("/medical/chat", async (req, res) => {
+    try {
+      const { ai } = getAiClients();
+      const {
+        message = "",
+        history = [],
+        profileContext = "",
+        authorizedRecords = [],
+        clientTimeZone = "",
+      } = req.body ?? {};
+
+      const cleanMessage = String(message || "").trim();
+      if (!cleanMessage) {
+        res.status(400).json({ error: "Please enter a health question." });
+        return;
+      }
+
+      const recordsContext =
+        Array.isArray(authorizedRecords) && authorizedRecords.length > 0
+          ? authorizedRecords
+              .slice(0, 8)
+              .map(
+                (r: { title?: string; category?: string; recordDate?: string; summary?: string }) =>
+                  `[${r.category || "record"} | ${r.recordDate || "undated"}] ${r.title || "Record"}: ${String(r.summary || "").slice(0, 1200)}`
+              )
+              .join("\n")
+          : "No personal documents authorized for this chat turn.";
+
+      const historyText =
+        Array.isArray(history) && history.length > 0
+          ? history
+              .slice(-10)
+              .map(
+                (m: { role?: string; content?: string }) =>
+                  `${m.role === "assistant" ? "Metis Health" : "User"}: ${String(m.content || "").slice(0, 1500)}`
+              )
+              .join("\n")
+          : "";
+
+      const parts: Array<Record<string, unknown>> = [
+        {
+          text: [
+            profileContext ? `Authorized User Health Profile:\n${String(profileContext).slice(0, 2000)}` : "",
+            `Authorized Health Records:\n${recordsContext}`,
+            historyText ? `Recent Conversation:\n${historyText}` : "",
+            `Current User Question: ${cleanMessage}`,
+            "Respond naturally, clearly, and empathetically using clean Markdown when helpful. Avoid repeating robotic legal disclaimers in every turn — instead communicate naturally like an informed healthcare guide, ask 1-2 targeted clarifying questions when useful, explain medical terms in plain language, and immediately trigger emergencyAlert=true + urgencyLevel='emergency' with India 112 guidance if red-flag symptoms appear.",
+          ]
+            .filter(Boolean)
+            .join("\n\n"),
+        },
+      ];
+
+      const result = await runMedicalStructuredAi<{
+        reply: string;
+        urgencyLevel: string;
+        emergencyAlert: boolean;
+        emergencyGuidance: string;
+      }>(
+        ai,
+        parts,
+        {
+          type: Type.OBJECT,
+          properties: {
+            reply: { type: Type.STRING },
+            urgencyLevel: {
+              type: Type.STRING,
+              enum: ["routine", "soon", "urgent", "emergency"],
+            },
+            emergencyAlert: { type: Type.BOOLEAN },
+            emergencyGuidance: { type: Type.STRING },
+          },
+          required: ["reply", "urgencyLevel", "emergencyAlert", "emergencyGuidance"],
+        },
+        "",
+        String(clientTimeZone || "")
+      );
+
+      res.json(result);
+    } catch (err) {
+      const formatted = formatApiError(err);
+      res.status(formatted.status).json({ error: formatted.message });
+    }
+  });
+
+  // 14g. AI Health Risk Assessment
+  router.post("/medical/risk-assessment", async (req, res) => {
+    try {
+      const { ai } = getAiClients();
+      const {
+        age,
+        biologicalSex = "",
+        heightCm,
+        weightKg,
+        activityLevel = "",
+        sleepHours = "",
+        dietHabits = "",
+        smokingStatus = "",
+        alcoholUse = "",
+        existingConditions = "",
+        familyHistory = "",
+        clientTimeZone = "",
+      } = req.body ?? {};
+
+      const h = Number(heightCm);
+      const w = Number(weightKg);
+      let bmi: number | null = null;
+      let bmiCategory = "Not calculated (height/weight optional)";
+      if (Number.isFinite(h) && h > 50 && Number.isFinite(w) && w > 10) {
+        const hm = h / 100;
+        bmi = Number((w / (hm * hm)).toFixed(1));
+        if (bmi < 18.5) bmiCategory = "Underweight (< 18.5)";
+        else if (bmi < 25) bmiCategory = "Normal range (18.5 – 24.9)";
+        else if (bmi < 30) bmiCategory = "Overweight (25.0 – 29.9)";
+        else bmiCategory = "Obesity range (>= 30.0)";
+      }
+
+      const parts: Array<Record<string, unknown>> = [
+        {
+          text: [
+            "Generate an informational preventive healthcare & lifestyle risk assessment.",
+            `Age: ${age ?? "Not specified"}`,
+            `Biological Sex: ${biologicalSex || "Not specified"}`,
+            `Height (cm): ${heightCm ?? "Not specified"} | Weight (kg): ${weightKg ?? "Not specified"} | Calculated BMI: ${bmi !== null ? `${bmi} (${bmiCategory})` : "Not available"}`,
+            `Physical Activity: ${activityLevel || "Not specified"}`,
+            `Sleep Pattern: ${sleepHours || "Not specified"}`,
+            `Dietary Habits: ${dietHabits || "Not specified"}`,
+            `Smoking / Tobacco: ${smokingStatus || "Not specified"}`,
+            `Alcohol Use: ${alcoholUse || "Not specified"}`,
+            `Existing Conditions: ${existingConditions || "None listed"}`,
+            `Family Medical History: ${familyHistory || "None listed"}`,
+            "Do NOT present this as a validated clinical risk score or medical diagnosis. Focus on constructive preventive care, lifestyle observations, modifiable risk factors, and age/context-appropriate routine screenings (e.g., BP, lipid profile, HbA1c, vision/dental, cancer screenings where applicable).",
+          ].join("\n"),
+        },
+      ];
+
+      const result = await runMedicalStructuredAi<Record<string, unknown>>(
+        ai,
+        parts,
+        {
+          type: Type.OBJECT,
+          properties: {
+            overallSummary: { type: Type.STRING },
+            lifestyleObservations: { type: Type.ARRAY, items: { type: Type.STRING } },
+            potentialRiskFactors: { type: Type.ARRAY, items: { type: Type.STRING } },
+            sleepAndActivityNotes: { type: Type.ARRAY, items: { type: Type.STRING } },
+            preventiveSuggestions: { type: Type.ARRAY, items: { type: Type.STRING } },
+            routineScreenings: { type: Type.ARRAY, items: { type: Type.STRING } },
+            nonClinicalDisclaimer: { type: Type.STRING },
+          },
+          required: [
+            "overallSummary",
+            "lifestyleObservations",
+            "potentialRiskFactors",
+            "sleepAndActivityNotes",
+            "preventiveSuggestions",
+            "routineScreenings",
+            "nonClinicalDisclaimer",
+          ],
+        },
+        "",
+        String(clientTimeZone || "")
+      );
+
+      res.json({
+        bmi,
+        bmiCategory,
+        ...result,
+      });
+    } catch (err) {
+      const formatted = formatApiError(err);
+      res.status(formatted.status).json({ error: formatted.message });
+    }
+  });
+
+  // 14h. Medication Information Assistant (Text or Prescription Upload)
+  router.post(
+    "/medical/medication",
+    upload.single("prescription"),
+    async (req, res) => {
+      const file = req.file;
+      try {
+        const { ai } = getAiClients();
+        const medicationName = String(req.body?.medicationName || "").trim();
+        const currentMedications = String(req.body?.currentMedications || "").trim();
+        const allergies = String(req.body?.allergies || "").trim();
+        const clientTimeZone = String(req.body?.clientTimeZone || "").trim();
+
+        if (!medicationName && !file) {
+          res.status(400).json({
+            error: "Enter a medicine name or upload a prescription image/PDF.",
+          });
+          return;
+        }
+
+        const parts: Array<Record<string, unknown>> = [];
+        if (file) {
+          if (!ALLOWED_MEDICAL_DOC_MIMES.has(file.mimetype)) {
+            res.status(400).json({
+              error: "Prescription must be PDF, JPG, JPEG, PNG, or WEBP.",
+            });
+            return;
+          }
+          if (file.size > MAX_MEDICAL_FILE_BYTES) {
+            res.status(400).json({ error: "File exceeds 20MB limit." });
+            return;
+          }
+          const buf = await fs.promises.readFile(file.path);
+          parts.push({
+            inlineData: { data: buf.toString("base64"), mimeType: file.mimetype },
+          });
+        }
+
+        parts.push({
+          text: [
+            medicationName
+              ? `Provide reliable general medication reference information for: "${medicationName}".`
+              : "Read the uploaded prescription carefully and provide reliable general medication information for the clearly identifiable medicine(s).",
+            currentMedications ? `User's Other Current Medications: ${currentMedications}` : "",
+            allergies ? `User's Known Allergies: ${allergies}` : "",
+            "STRICT RULES:",
+            "- Never recommend starting, stopping, or changing dosages.",
+            "- Clearly distinguish general drug reference information from personalized medical advice.",
+            "- If handwriting on a prescription is unclear, explicitly say so rather than guessing a medication name.",
+          ]
+            .filter(Boolean)
+            .join("\n"),
+        });
+
+        const result = await runMedicalStructuredAi<Record<string, unknown>>(
+          ai,
+          parts,
+          {
+            type: Type.OBJECT,
+            properties: {
+              medicationName: { type: Type.STRING },
+              genericName: { type: Type.STRING },
+              drugCategory: { type: Type.STRING },
+              commonUses: { type: Type.ARRAY, items: { type: Type.STRING } },
+              commonSideEffects: { type: Type.ARRAY, items: { type: Type.STRING } },
+              importantPrecautions: {
+                type: Type.ARRAY,
+                items: { type: Type.STRING },
+              },
+              knownInteractions: { type: Type.ARRAY, items: { type: Type.STRING } },
+              storageInstructions: { type: Type.STRING },
+              questionsForPharmacistOrDoctor: {
+                type: Type.ARRAY,
+                items: { type: Type.STRING },
+              },
+              generalInfoNotice: { type: Type.STRING },
+            },
+            required: [
+              "medicationName",
+              "genericName",
+              "drugCategory",
+              "commonUses",
+              "commonSideEffects",
+              "importantPrecautions",
+              "knownInteractions",
+              "storageInstructions",
+              "questionsForPharmacistOrDoctor",
+              "generalInfoNotice",
+            ],
+          },
+          "",
+          clientTimeZone
+        );
+
+        res.json(result);
+      } catch (err) {
+        const formatted = formatApiError(err);
+        res.status(formatted.status).json({ error: formatted.message });
+      } finally {
+        if (file) await cleanupFile(file.path);
+      }
+    }
+  );
+
+  // 14i. Doctor Consultation Preparation Generator
+  router.post("/medical/consultation-prep", async (req, res) => {
+    try {
+      const { ai } = getAiClients();
+      const {
+        specialty = "General Physician",
+        appointmentReason = "",
+        symptoms = "",
+        timelineNotes = "",
+        profileSummary = "",
+        recentAssessments = [],
+        authorizedRecords = [],
+        clientTimeZone = "",
+      } = req.body ?? {};
+
+      if (
+        !appointmentReason &&
+        !symptoms &&
+        (!Array.isArray(recentAssessments) || recentAssessments.length === 0) &&
+        (!Array.isArray(authorizedRecords) || authorizedRecords.length === 0)
+      ) {
+        res.status(400).json({
+          error:
+            "Enter your visit reason or symptoms (or select saved assessments/records) to prepare a consultation guide.",
+        });
+        return;
+      }
+
+      const parts: Array<Record<string, unknown>> = [
+        {
+          text: [
+            `Create a concise, well-organized Doctor Consultation Preparation Summary for a visit with: ${String(specialty)}.`,
+            appointmentReason ? `Visit Reason: ${String(appointmentReason)}` : "",
+            symptoms ? `Current Symptoms: ${String(symptoms)}` : "",
+            timelineNotes ? `Chronological Notes: ${String(timelineNotes)}` : "",
+            profileSummary ? `Patient Profile:\n${String(profileSummary)}` : "",
+            Array.isArray(recentAssessments) && recentAssessments.length > 0
+              ? `Recent AI Assessments:\n${recentAssessments.slice(0, 5).map((a: { title?: string; summary?: string }) => `- ${a.title}: ${String(a.summary || "").slice(0, 400)}`).join("\n")}`
+              : "",
+            Array.isArray(authorizedRecords) && authorizedRecords.length > 0
+              ? `Relevant Uploaded Reports:\n${authorizedRecords.slice(0, 5).map((r: { title?: string; recordDate?: string; summary?: string }) => `- ${r.title} (${r.recordDate}): ${String(r.summary || "").slice(0, 400)}`).join("\n")}`
+              : "",
+            "Organize clearly so the patient can hand or read this summary to their doctor during a short appointment.",
+          ]
+            .filter(Boolean)
+            .join("\n"),
+        },
+      ];
+
+      const result = await runMedicalStructuredAi<Record<string, unknown>>(
+        ai,
+        parts,
+        {
+          type: Type.OBJECT,
+          properties: {
+            title: { type: Type.STRING },
+            symptomSummary: { type: Type.STRING },
+            chronologicalTimeline: { type: Type.ARRAY, items: { type: Type.STRING } },
+            medicalHistoryOverview: { type: Type.STRING },
+            reportHighlights: { type: Type.ARRAY, items: { type: Type.STRING } },
+            questionsForDoctor: { type: Type.ARRAY, items: { type: Type.STRING } },
+            itemsToBring: { type: Type.ARRAY, items: { type: Type.STRING } },
+            redFlagsToMentionImmediately: {
+              type: Type.ARRAY,
+              items: { type: Type.STRING },
+            },
+          },
+          required: [
+            "title",
+            "symptomSummary",
+            "chronologicalTimeline",
+            "medicalHistoryOverview",
+            "reportHighlights",
+            "questionsForDoctor",
+            "itemsToBring",
+            "redFlagsToMentionImmediately",
+          ],
+        },
+        "",
+        String(clientTimeZone || "")
+      );
+
+      res.json(result);
+    } catch (err) {
+      const formatted = formatApiError(err);
+      res.status(formatted.status).json({ error: formatted.message });
     }
   });
 

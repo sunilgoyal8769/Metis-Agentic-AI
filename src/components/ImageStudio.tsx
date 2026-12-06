@@ -1,403 +1,388 @@
 import {
   AlertCircle,
   Download,
+  ExternalLink,
+  Globe,
   Image as ImageIcon,
+  Images,
   Loader2,
-  RotateCw,
+  Plus,
   ScanSearch,
-  Sliders,
-  Upload,
+  SlidersHorizontal,
+  Sparkles,
   Wand2,
   X,
 } from "lucide-react";
 import { useEffect, useRef, useState, type ChangeEvent } from "react";
-import { downloadDataUrl, fileToBase64, generateOrEditImage } from "../lib/api";
-import { applyAiImageEditRecipe } from "../lib/mediaRenderer";
-import { CURATED_STUDIO_VISUALS, type GeneratedAsset } from "../types/metis";
+import {
+  downloadDataUrl,
+  enhanceImagePrompt,
+  fileToBase64,
+  generateOrEditImage,
+} from "../lib/api";
+import {
+  CURATED_STUDIO_VISUALS,
+  type GeneratedAsset,
+  type GroundingSource,
+} from "../types/metis";
 
 interface ImageStudioProps {
   prefillPrompt?: string;
   onSaveAsset: (asset: GeneratedAsset) => void;
   onSendToAnalyze: (dataUrl: string, mimeType: string, name: string) => void;
+  onOpenInEditor: (dataUrl: string, mimeType: string, name: string) => void;
 }
 
-interface CanvasAdjustments {
-  brightness: number;
-  contrast: number;
-  saturate: number;
-  sepia: number;
-  grayscale: number;
-  rotate: number;
+interface GeneratedFrame {
+  id: string;
+  dataUrl: string;
+  mimeType: string;
+  caption?: string;
+  model: string;
+  resolution: string;
+  aspectRatio: string;
+  title: string;
+  sources?: GroundingSource[];
+  fallbackNotice?: string;
 }
 
-const DEFAULT_ADJUSTMENTS: CanvasAdjustments = {
-  brightness: 100,
-  contrast: 100,
-  saturate: 100,
-  sepia: 0,
-  grayscale: 0,
-  rotate: 0,
-};
+const STYLE_PRESETS = [
+  { id: "", label: "Auto / Direct" },
+  {
+    id: "Ultra-detailed 4K photorealistic photography, natural optical physics, crisp micro-textures, subtle depth of field, medium format camera",
+    label: "Photorealistic 4K",
+  },
+  {
+    id: "High-fashion editorial magazine photography, dramatic directional studio lighting, Leica 50mm lens, refined tonal grade",
+    label: "Editorial",
+  },
+  {
+    id: "Commercial luxury product photography on honed stone surface, diffused softbox reflections, crisp studio shadows, 85mm macro",
+    label: "Product Studio",
+  },
+  {
+    id: "Architectural digest photography, warm natural sunlight casting geometric shadows, clean structural symmetry, tilt-shift lens",
+    label: "Architecture",
+  },
+  {
+    id: "Cinematic 70mm anamorphic film still, atmospheric haze, rich tungsten and twilight shadow contrast, storytelling framing",
+    label: "Cinema Still",
+  },
+  {
+    id: "Precision isometric 3D technical cutaway render, brushed titanium and glass materials, clean neutral studio rim lighting",
+    label: "Isometric 3D",
+  },
+];
+
+const ASPECT_RATIOS = [
+  { id: "16:9", label: "16:9 Landscape", extended: false },
+  { id: "1:1", label: "1:1 Square", extended: false },
+  { id: "4:3", label: "4:3 Editorial", extended: false },
+  { id: "3:4", label: "3:4 Portrait", extended: false },
+  { id: "9:16", label: "9:16 Vertical", extended: false },
+  { id: "4:1", label: "4:1 Panoramic Banner", extended: true },
+  { id: "1:4", label: "1:4 Tall Strip", extended: true },
+  { id: "8:1", label: "8:1 Ultra-Wide Header", extended: true },
+  { id: "1:8", label: "1:8 Skyscraper", extended: true },
+];
 
 const IMAGE_PROMPTS = [
-  "Editorial studio product photography of a matte obsidian espresso machine with brushed brass accents on limestone, directional morning sunlight, 85mm lens.",
-  "Architectural interior of a quiet Nordic timber library overlooking mist-covered pines at dusk, warm pendant lamps, calm atmospheric depth.",
-  "Macro botanical study of silver eucalyptus leaves with fine morning dew drops against dark slate, crisp shallow depth of field.",
-  "Isometric technical cutaway illustration of a precision mechanical chronograph watch movement in polished steel and warm gold gears.",
+  "Editorial studio product photography of a matte obsidian espresso machine with brushed brass accents on honed travertine limestone, directional morning sunlight, 85mm medium format lens, ultra-crisp micro-textures.",
+  "Architectural interior of a quiet Nordic cedar timber library overlooking mist-covered pines at blue hour, warm brass pendant lamps, wet slate reflection, calm atmospheric depth.",
+  "Macro botanical study of silver eucalyptus leaves with crystal-clear morning dew drops against volcanic dark slate, soft rim light, razor-sharp shallow depth of field.",
+  "Cinematic wide aerial view of an alpine glass observatory cantilevered over snow-dusted basalt cliffs at golden sunrise, drifting valley mist, 70mm film clarity.",
 ];
 
 export function ImageStudio({
   prefillPrompt,
   onSaveAsset,
   onSendToAnalyze,
+  onOpenInEditor,
 }: ImageStudioProps) {
-  const [mode, setMode] = useState<"generate" | "edit">("generate");
   const [prompt, setPrompt] = useState(prefillPrompt || "");
+  const [negativePrompt, setNegativePrompt] = useState("");
   const [model, setModel] = useState<
-    "gemini-3.1-flash-lite-image" | "gemini-nano-banana-2.1"
-  >("gemini-3.1-flash-lite-image");
+    "gemini-nano-banana-2.1" | "gemini-3.1-flash-lite-image"
+  >("gemini-nano-banana-2.1");
   const [aspectRatio, setAspectRatio] = useState("16:9");
-  const [imageSize, setImageSize] = useState("1K");
-  const [sourceImage, setSourceImage] = useState<{
-    data: string;
-    mimeType: string;
-    dataUrl: string;
-    name: string;
-  } | null>(null);
-  const [activeImage, setActiveImage] = useState<{
-    dataUrl: string;
-    mimeType: string;
-    caption?: string;
-    interactionId?: string;
-    model?: string;
-    title: string;
-  } | null>(null);
-  const [adjustments, setAdjustments] =
-    useState<CanvasAdjustments>(DEFAULT_ADJUSTMENTS);
-  const [showAdjustPanel, setShowAdjustPanel] = useState(false);
+  const [imageSize, setImageSize] = useState<"1K" | "2K" | "4K">("4K");
+  const [stylePreset, setStylePreset] = useState(STYLE_PRESETS[1].id);
+  const [useWebSearch, setUseWebSearch] = useState(false);
+  const [useImageSearch, setUseImageSearch] = useState(false);
+  const [referenceImages, setReferenceImages] = useState<
+    Array<{ id: string; data: string; mimeType: string; dataUrl: string; name: string }>
+  >([]);
+
+  const [frames, setFrames] = useState<GeneratedFrame[]>([]);
+  const [activeFrameId, setActiveFrameId] = useState<string | null>(null);
   const [isLoading, setIsLoading] = useState(false);
+  const [isEnhancingPrompt, setIsEnhancingPrompt] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  const uploadRef = useRef<HTMLInputElement | null>(null);
+  const refUploadInputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
     if (prefillPrompt) setPrompt(prefillPrompt);
   }, [prefillPrompt]);
 
-  const handleUploadSource = async (e: ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
-    const base64 = await fileToBase64(file);
-    const dataUrl = `data:${file.type || "image/png"};base64,${base64}`;
-    setSourceImage({
-      data: base64,
-      mimeType: file.type || "image/png",
-      dataUrl,
-      name: file.name,
-    });
-    setActiveImage({
-      dataUrl,
-      mimeType: file.type || "image/png",
-      title: file.name,
-    });
-    setAdjustments(DEFAULT_ADJUSTMENTS);
-    setMode("edit");
+  const activeFrame =
+    frames.find((f) => f.id === activeFrameId) || frames[0] || null;
+
+  const handleAddReferences = async (e: ChangeEvent<HTMLInputElement>) => {
+    const files = Array.from(e.target.files || []).slice(
+      0,
+      Math.max(0, 3 - referenceImages.length)
+    );
+    if (files.length === 0) return;
+
+    const added: typeof referenceImages = [];
+    for (const file of files) {
+      const base64 = await fileToBase64(file);
+      const mimeType = file.type || "image/png";
+      added.push({
+        id: crypto.randomUUID(),
+        data: base64,
+        mimeType,
+        dataUrl: `data:${mimeType};base64,${base64}`,
+        name: file.name,
+      });
+    }
+    setReferenceImages((prev) => [...prev, ...added].slice(0, 3));
     e.target.value = "";
   };
 
-  const loadSampleIntoCanvas = async (sampleUrl: string, title: string, samplePrompt: string) => {
+  const handleEnhancePrompt = async () => {
+    if (!prompt.trim() || isEnhancingPrompt) return;
+    setIsEnhancingPrompt(true);
+    setError(null);
     try {
-      const response = await fetch(sampleUrl);
-      const blob = await response.blob();
-      const file = new File([blob], `${title.toLowerCase().replace(/\s+/g, "-")}.jpg`, {
-        type: blob.type || "image/jpeg",
+      const selectedStyleLabel =
+        STYLE_PRESETS.find((s) => s.id === stylePreset)?.label || "";
+      const res = await enhanceImagePrompt({
+        prompt: prompt.trim(),
+        style: selectedStyleLabel !== "Auto / Direct" ? selectedStyleLabel : "",
+        aspectRatio,
       });
-      const base64 = await fileToBase64(file);
-      const dataUrl = `data:${file.type};base64,${base64}`;
-      setActiveImage({ dataUrl, mimeType: file.type, title });
-      setSourceImage({ data: base64, mimeType: file.type, dataUrl, name: title });
-      setPrompt(samplePrompt);
-      setAdjustments(DEFAULT_ADJUSTMENTS);
-      setShowAdjustPanel(true);
-    } catch {
-      setActiveImage({ dataUrl: sampleUrl, mimeType: "image/jpeg", title });
+      if (res.enhancedPrompt) {
+        setPrompt(res.enhancedPrompt);
+      }
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : "Could not enhance prompt."
+      );
+    } finally {
+      setIsEnhancingPrompt(false);
     }
   };
 
-  const handleSubmit = async () => {
+  const handleGenerate = async () => {
     if (!prompt.trim() || isLoading) return;
     setIsLoading(true);
     setError(null);
 
     try {
-      let editSource: { data: string; mimeType: string } | undefined;
-      let editSourceDataUrl = "";
-      if (mode === "edit") {
-        if (sourceImage) {
-          editSource = {
-            data: sourceImage.data,
-            mimeType: sourceImage.mimeType,
-          };
-          editSourceDataUrl = sourceImage.dataUrl;
-        } else if (activeImage?.dataUrl.startsWith("data:")) {
-          const commaIdx = activeImage.dataUrl.indexOf(",");
-          if (commaIdx > 0) {
-            editSource = {
-              data: activeImage.dataUrl.slice(commaIdx + 1),
-              mimeType: activeImage.mimeType || "image/png",
-            };
-            editSourceDataUrl = activeImage.dataUrl;
-          }
-        }
-      }
-
-      // If editing an SVG canvas, rasterize it to PNG first so multimodal vision inspects clean pixels
-      if (editSource && editSource.mimeType.includes("svg") && editSourceDataUrl) {
-        const rasterized = await applyAiImageEditRecipe(editSourceDataUrl, {
-          filter: {
-            brightness: 100,
-            contrast: 100,
-            saturate: 100,
-            sepia: 0,
-            grayscale: 0,
-            hueRotate: 0,
-            vignette: 0,
-            tintColor: "#000000",
-            tintOpacity: 0,
-          },
-        });
-        const idx = rasterized.dataUrl.indexOf(",");
-        editSource = {
-          data: idx > 0 ? rasterized.dataUrl.slice(idx + 1) : editSource.data,
-          mimeType: "image/png",
-        };
-        editSourceDataUrl = rasterized.dataUrl;
-      }
-
       const result = await generateOrEditImage({
         prompt: prompt.trim(),
         model,
         aspectRatio,
-        imageSize,
-        sourceImage: editSource,
+        imageSize: model === "gemini-nano-banana-2.1" ? imageSize : "1K",
+        negativePrompt: negativePrompt.trim() || undefined,
+        stylePreset: stylePreset || undefined,
+        useWebSearch:
+          model === "gemini-nano-banana-2.1" ? useWebSearch : false,
+        useImageSearch:
+          model === "gemini-nano-banana-2.1" ? useImageSearch : false,
+        referenceImages: referenceImages.map((r) => ({
+          data: r.data,
+          mimeType: r.mimeType,
+        })),
       });
 
-      let finalDataUrl = "";
-      let finalMime = result.mimeType || "image/png";
-
-      if (result.editRecipe && editSourceDataUrl) {
-        const composited = await applyAiImageEditRecipe(
-          editSourceDataUrl,
-          result.editRecipe
-        );
-        finalDataUrl = composited.dataUrl;
-        finalMime = composited.mimeType;
-      } else if (result.imageBase64) {
-        finalDataUrl = `data:${finalMime};base64,${result.imageBase64}`;
-      } else {
+      if (!result.imageBase64) {
         throw new Error("No image data returned.");
       }
 
-      setActiveImage({
+      const finalMime = result.mimeType || "image/png";
+      const finalDataUrl = `data:${finalMime};base64,${result.imageBase64}`;
+      const newFrame: GeneratedFrame = {
+        id: crypto.randomUUID(),
         dataUrl: finalDataUrl,
         mimeType: finalMime,
         caption: result.caption,
-        interactionId: result.interactionId,
         model: result.model,
-        title: prompt.trim().slice(0, 48),
-      });
-      setAdjustments(DEFAULT_ADJUSTMENTS);
+        resolution: result.resolution || imageSize,
+        aspectRatio,
+        title: prompt.trim().slice(0, 56),
+        sources: result.sources,
+        fallbackNotice: result.fallbackNotice,
+      };
+
+      setFrames((prev) => [newFrame, ...prev]);
+      setActiveFrameId(newFrame.id);
 
       onSaveAsset({
-        id: crypto.randomUUID(),
+        id: newFrame.id,
         kind: "image",
-        title: prompt.trim().slice(0, 48),
+        title: newFrame.title,
         prompt: prompt.trim(),
         dataUrl: finalDataUrl,
         mimeType: finalMime,
         model: result.model,
         createdAt: Date.now(),
-        meta: `${aspectRatio} · ${mode === "edit" ? "AI Edit" : "Metis Vision"}`,
+        meta: `${newFrame.resolution} · ${aspectRatio} · ${result.model}`,
         interactionId: result.interactionId,
       });
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Image request failed.");
+      setError(err instanceof Error ? err.message : "Image generation failed.");
     } finally {
       setIsLoading(false);
     }
   };
 
-  const handleExportAdjustedPng = () => {
-    if (!activeImage) return;
-    const img = new Image();
-    img.crossOrigin = "anonymous";
-    img.onload = () => {
-      const rad = (adjustments.rotate * Math.PI) / 180;
-      const isSwapped = adjustments.rotate % 180 !== 0;
-      const canvas = document.createElement("canvas");
-      canvas.width = isSwapped ? img.height : img.width;
-      canvas.height = isSwapped ? img.width : img.height;
-      const ctx = canvas.getContext("2d");
-      if (!ctx) return;
-
-      ctx.filter = `brightness(${adjustments.brightness}%) contrast(${adjustments.contrast}%) saturate(${adjustments.saturate}%) sepia(${adjustments.sepia}%) grayscale(${adjustments.grayscale}%)`;
-      ctx.translate(canvas.width / 2, canvas.height / 2);
-      ctx.rotate(rad);
-      ctx.drawImage(img, -img.width / 2, -img.height / 2);
-
-      const exported = canvas.toDataURL("image/png");
-      downloadDataUrl(exported, `metis-image-${Date.now().toString().slice(-5)}.png`);
-    };
-    img.src = activeImage.dataUrl;
+  const handleDownloadActive = () => {
+    if (!activeFrame) return;
+    const ext = activeFrame.mimeType.includes("svg")
+      ? "svg"
+      : activeFrame.mimeType.includes("jpeg")
+        ? "jpg"
+        : "png";
+    downloadDataUrl(
+      activeFrame.dataUrl,
+      `metis-${activeFrame.resolution.toLowerCase()}-${Date.now().toString().slice(-5)}.${ext}`
+    );
   };
 
-  const useActiveAsEditSource = () => {
-    if (!activeImage) return;
-    const commaIdx = activeImage.dataUrl.indexOf(",");
-    if (commaIdx < 0) return;
-    setSourceImage({
-      data: activeImage.dataUrl.slice(commaIdx + 1),
-      mimeType: activeImage.mimeType,
-      dataUrl: activeImage.dataUrl,
-      name: activeImage.title || "Current Canvas",
-    });
-    setMode("edit");
+  const loadSampleToEditor = async (url: string, title: string) => {
+    try {
+      const resp = await fetch(url);
+      const blob = await resp.blob();
+      const file = new File([blob], `${title}.jpg`, {
+        type: blob.type || "image/jpeg",
+      });
+      const base64 = await fileToBase64(file);
+      onOpenInEditor(
+        `data:${file.type};base64,${base64}`,
+        file.type,
+        title
+      );
+    } catch {
+      onOpenInEditor(url, "image/jpeg", title);
+    }
   };
 
-  const filterCss = `brightness(${adjustments.brightness}%) contrast(${adjustments.contrast}%) saturate(${adjustments.saturate}%) sepia(${adjustments.sepia}%) grayscale(${adjustments.grayscale}%)`;
+  const isNanoBanana = model === "gemini-nano-banana-2.1";
 
   return (
     <div className="h-full overflow-y-auto px-4 sm:px-8 py-6">
-      <div className="max-w-6xl mx-auto grid grid-cols-1 lg:grid-cols-[380px_1fr] gap-6 items-start">
-        {/* Left Controls */}
+      <div className="max-w-7xl mx-auto grid grid-cols-1 lg:grid-cols-[400px_1fr] gap-6 items-start">
+        {/* Left Creation Control Panel */}
         <section className="rounded-xl border border-neutral-200 dark:border-white/10 bg-white dark:bg-[#13161B] p-5 space-y-5">
-          <div className="flex items-center justify-between gap-2">
+          <div className="flex items-start justify-between gap-2">
             <div>
               <h2 className="font-editorial text-xl font-semibold text-neutral-900 dark:text-white">
-                Image Studio
+                4K Image Studio
               </h2>
               <p className="text-xs text-neutral-500 dark:text-neutral-400 mt-0.5">
-                Synthesize, edit with prompts, or grade directly
+                Ultra-detailed generation powered by Nano Banana 2.1
               </p>
             </div>
-          </div>
-
-          <div className="grid grid-cols-2 gap-1 p-1 rounded-lg bg-neutral-100 dark:bg-white/[0.05]">
             <button
               type="button"
-              onClick={() => setMode("generate")}
-              className={`py-2 px-3 rounded-md text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                mode === "generate"
-                  ? "bg-white dark:bg-[#1D222B] text-neutral-900 dark:text-white shadow-xs"
-                  : "text-neutral-600 dark:text-neutral-400 hover:text-neutral-900 dark:hover:text-white"
-              }`}
+              onClick={() =>
+                activeFrame
+                  ? onOpenInEditor(
+                      activeFrame.dataUrl,
+                      activeFrame.mimeType,
+                      activeFrame.title
+                    )
+                  : onOpenInEditor("", "image/png", "")
+              }
+              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-neutral-200 dark:border-white/10 text-xs font-medium text-neutral-700 dark:text-neutral-200 hover:border-amber-600/50 dark:hover:border-[#E5A93B]/50 whitespace-nowrap shrink-0 cursor-pointer"
             >
-              Text to Image
-            </button>
-            <button
-              type="button"
-              onClick={() => setMode("edit")}
-              className={`py-2 px-3 rounded-md text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                mode === "edit"
-                  ? "bg-white dark:bg-[#1D222B] text-neutral-900 dark:text-white shadow-xs"
-                  : "text-neutral-600 dark:text-neutral-400 hover:text-neutral-900 dark:hover:text-white"
-              }`}
-            >
-              AI Image Edit
+              <SlidersHorizontal className="w-3.5 h-3.5 text-amber-700 dark:text-[#E5A93B]" />
+              <span>Pro Editor</span>
             </button>
           </div>
 
-          {mode === "edit" && (
-            <div className="space-y-2">
-              <div className="flex items-center justify-between text-xs">
-                <span className="font-medium text-neutral-700 dark:text-neutral-300">
-                  Source Image
-                </span>
-                {sourceImage && (
-                  <button
-                    type="button"
-                    onClick={() => setSourceImage(null)}
-                    className="text-neutral-500 hover:text-red-500 cursor-pointer"
-                  >
-                    Clear
-                  </button>
-                )}
-              </div>
-              <input
-                ref={uploadRef}
-                type="file"
-                accept="image/*"
-                onChange={handleUploadSource}
-                className="hidden"
-              />
-              {sourceImage ? (
-                <div className="relative rounded-lg overflow-hidden border border-neutral-200 dark:border-white/10 h-32 bg-neutral-100 dark:bg-[#0B0D10]">
-                  <img
-                    src={sourceImage.dataUrl}
-                    alt={sourceImage.name}
-                    referrerPolicy="no-referrer"
-                    className="w-full h-full object-contain"
-                  />
-                  <button
-                    type="button"
-                    onClick={() => setSourceImage(null)}
-                    aria-label="Remove source image"
-                    className="absolute top-2 right-2 p-1 rounded-md bg-black/70 text-white hover:bg-black cursor-pointer"
-                  >
-                    <X className="w-3.5 h-3.5" />
-                  </button>
-                </div>
-              ) : (
-                <button
-                  type="button"
-                  onClick={() => uploadRef.current?.click()}
-                  className="w-full py-6 px-4 rounded-lg border border-dashed border-neutral-300 dark:border-white/15 hover:border-amber-600/60 dark:hover:border-[#E5A93B]/60 flex flex-col items-center gap-2 text-xs text-neutral-500 dark:text-neutral-400 transition-colors cursor-pointer"
-                >
-                  <Upload className="w-4 h-4" />
-                  <span>Upload a photo to edit or grade</span>
-                </button>
-              )}
-            </div>
-          )}
-
+          {/* Prompt + Enhance Prompt Button */}
           <div className="space-y-1.5">
-            <label className="block text-xs font-medium text-neutral-700 dark:text-neutral-300">
-              {mode === "generate" ? "Visual Direction" : "Edit Instruction"}
-            </label>
+            <div className="flex items-center justify-between">
+              <label className="text-xs font-medium text-neutral-700 dark:text-neutral-300">
+                Visual Direction
+              </label>
+              <button
+                type="button"
+                disabled={!prompt.trim() || isEnhancingPrompt}
+                onClick={handleEnhancePrompt}
+                className="inline-flex items-center gap-1 text-[11px] font-medium text-amber-700 dark:text-[#E5A93B] hover:underline disabled:opacity-40 cursor-pointer"
+              >
+                {isEnhancingPrompt ? (
+                  <Loader2 className="w-3 h-3 animate-spin" />
+                ) : (
+                  <Sparkles className="w-3 h-3" />
+                )}
+                <span>Enhance Prompt</span>
+              </button>
+            </div>
             <textarea
               rows={4}
               value={prompt}
               onChange={(e) => setPrompt(e.target.value)}
-              placeholder={
-                mode === "generate"
-                  ? "Describe subject, lighting, lens, materials, and mood..."
-                  : "e.g. Shift lighting to golden twilight and add fine coastal mist..."
-              }
+              placeholder="Describe subject, material textures, lighting direction, optical camera lens, and mood..."
               className="w-full rounded-lg border border-neutral-200 dark:border-white/10 bg-neutral-50 dark:bg-[#0E1116] p-3 text-sm text-neutral-900 dark:text-white placeholder:text-neutral-400 focus:outline-none focus:border-[#E5A93B]"
             />
           </div>
 
+          {/* Style Direction Presets */}
+          <div className="space-y-1.5">
+            <label className="block text-xs font-medium text-neutral-600 dark:text-neutral-400">
+              Art Direction & Lens Style
+            </label>
+            <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-2 gap-1.5">
+              {STYLE_PRESETS.map((preset) => (
+                <button
+                  key={preset.label}
+                  type="button"
+                  onClick={() => setStylePreset(preset.id)}
+                  className={`px-2.5 py-1.5 rounded-lg border text-xs font-medium text-left truncate transition-colors cursor-pointer ${
+                    stylePreset === preset.id
+                      ? "border-amber-600 dark:border-[#E5A93B] bg-amber-600/10 dark:bg-[#E5A93B]/15 text-amber-800 dark:text-[#E5A93B]"
+                      : "border-neutral-200 dark:border-white/10 text-neutral-600 dark:text-neutral-400 hover:text-neutral-900 dark:hover:text-white"
+                  }`}
+                >
+                  {preset.label}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          {/* Model & Aspect Ratio */}
           <div className="grid grid-cols-2 gap-3 text-xs">
             <div className="space-y-1.5">
               <label className="block font-medium text-neutral-600 dark:text-neutral-400">
-                Model
+                Engine
               </label>
               <select
                 value={model}
-                onChange={(e) =>
-                  setModel(
-                    e.target.value as
-                      | "gemini-3.1-flash-lite-image"
-                      | "gemini-nano-banana-2.1"
-                  )
-                }
+                onChange={(e) => {
+                  const next = e.target.value as
+                    | "gemini-nano-banana-2.1"
+                    | "gemini-3.1-flash-lite-image";
+                  setModel(next);
+                  if (
+                    next === "gemini-3.1-flash-lite-image" &&
+                    ASPECT_RATIOS.find((r) => r.id === aspectRatio)?.extended
+                  ) {
+                    setAspectRatio("16:9");
+                  }
+                }}
                 className="w-full rounded-lg border border-neutral-200 dark:border-white/10 bg-neutral-50 dark:bg-[#0E1116] px-2.5 py-2 text-neutral-900 dark:text-white focus:outline-none focus:border-[#E5A93B]"
               >
-                <option value="gemini-3.1-flash-lite-image">
-                  Metis Vision (Fast)
-                </option>
                 <option value="gemini-nano-banana-2.1">
-                  Metis Vision Ultra (4K)
+                  Nano Banana 2.1 (4K)
+                </option>
+                <option value="gemini-3.1-flash-lite-image">
+                  Flash Lite Image (Fast)
                 </option>
               </select>
             </div>
@@ -411,29 +396,41 @@ export function ImageStudio({
                 onChange={(e) => setAspectRatio(e.target.value)}
                 className="w-full rounded-lg border border-neutral-200 dark:border-white/10 bg-neutral-50 dark:bg-[#0E1116] px-2.5 py-2 text-neutral-900 dark:text-white focus:outline-none focus:border-[#E5A93B]"
               >
-                <option value="16:9">16:9 Landscape</option>
-                <option value="1:1">1:1 Square</option>
-                <option value="4:3">4:3 Editorial</option>
-                <option value="3:4">3:4 Portrait</option>
-                <option value="9:16">9:16 Vertical</option>
+                {ASPECT_RATIOS.filter((r) => isNanoBanana || !r.extended).map(
+                  (r) => (
+                    <option key={r.id} value={r.id}>
+                      {r.label}
+                    </option>
+                  )
+                )}
               </select>
             </div>
           </div>
 
-          {model === "gemini-nano-banana-2.1" && (
+          {/* 1K / 2K / 4K Output Resolution */}
+          {isNanoBanana && (
             <div className="space-y-1.5 text-xs">
-              <label className="block font-medium text-neutral-600 dark:text-neutral-400">
-                Output Resolution
-              </label>
+              <div className="flex items-center justify-between">
+                <label className="font-medium text-neutral-600 dark:text-neutral-400">
+                  Output Resolution
+                </label>
+                <span className="font-mono text-[11px] text-neutral-500">
+                  {imageSize === "4K"
+                    ? "Ultra-HD 4K"
+                    : imageSize === "2K"
+                      ? "Studio 2K"
+                      : "Standard 1K"}
+                </span>
+              </div>
               <div className="grid grid-cols-3 gap-1.5">
-                {["1K", "2K", "4K"].map((res) => (
+                {(["1K", "2K", "4K"] as const).map((res) => (
                   <button
                     key={res}
                     type="button"
                     onClick={() => setImageSize(res)}
-                    className={`py-1.5 rounded-lg border text-xs font-mono transition-colors cursor-pointer ${
+                    className={`py-2 rounded-lg border text-xs font-mono transition-colors cursor-pointer ${
                       imageSize === res
-                        ? "border-amber-600 dark:border-[#E5A93B] bg-amber-600/10 dark:bg-[#E5A93B]/15 text-amber-800 dark:text-[#E5A93B]"
+                        ? "border-amber-600 dark:border-[#E5A93B] bg-amber-600/10 dark:bg-[#E5A93B]/15 text-amber-800 dark:text-[#E5A93B] font-semibold"
                         : "border-neutral-200 dark:border-white/10 text-neutral-600 dark:text-neutral-400"
                     }`}
                   >
@@ -444,6 +441,106 @@ export function ImageStudio({
             </div>
           )}
 
+          {/* Grounding Toggles (Nano Banana 2.1 exclusive) */}
+          {isNanoBanana && (
+            <div className="flex flex-col gap-2 text-xs text-neutral-700 dark:text-neutral-300 pt-1">
+              <label className="flex items-center justify-between cursor-pointer">
+                <span className="inline-flex items-center gap-2">
+                  <Globe className="w-3.5 h-3.5 text-neutral-500" />
+                  <span>Google Web Search Grounding</span>
+                </span>
+                <input
+                  type="checkbox"
+                  checked={useWebSearch}
+                  onChange={(e) => setUseWebSearch(e.target.checked)}
+                  className="accent-[#E5A93B]"
+                />
+              </label>
+              <label className="flex items-center justify-between cursor-pointer">
+                <span className="inline-flex items-center gap-2">
+                  <Images className="w-3.5 h-3.5 text-neutral-500" />
+                  <span>Google Image Search Context</span>
+                </span>
+                <input
+                  type="checkbox"
+                  checked={useImageSearch}
+                  onChange={(e) => setUseImageSearch(e.target.checked)}
+                  className="accent-[#E5A93B]"
+                />
+              </label>
+            </div>
+          )}
+
+          {/* Optional Reference Images (up to 3) */}
+          <div className="space-y-1.5 text-xs">
+            <div className="flex items-center justify-between">
+              <span className="font-medium text-neutral-600 dark:text-neutral-400">
+                Reference Images (Optional · {referenceImages.length}/3)
+              </span>
+              {referenceImages.length < 3 && (
+                <button
+                  type="button"
+                  onClick={() => refUploadInputRef.current?.click()}
+                  className="inline-flex items-center gap-1 text-amber-700 dark:text-[#E5A93B] hover:underline cursor-pointer"
+                >
+                  <Plus className="w-3 h-3" />
+                  <span>Add</span>
+                </button>
+              )}
+            </div>
+            <input
+              ref={refUploadInputRef}
+              type="file"
+              accept="image/*"
+              multiple
+              onChange={handleAddReferences}
+              className="hidden"
+            />
+            {referenceImages.length > 0 && (
+              <div className="grid grid-cols-3 gap-2">
+                {referenceImages.map((ref) => (
+                  <div
+                    key={ref.id}
+                    className="relative aspect-square rounded-lg overflow-hidden border border-neutral-200 dark:border-white/10 bg-neutral-100 dark:bg-black"
+                  >
+                    <img
+                      src={ref.dataUrl}
+                      alt={ref.name}
+                      referrerPolicy="no-referrer"
+                      className="w-full h-full object-cover"
+                    />
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setReferenceImages((prev) =>
+                          prev.filter((item) => item.id !== ref.id)
+                        )
+                      }
+                      aria-label={`Remove ${ref.name}`}
+                      className="absolute top-1 right-1 p-0.5 rounded bg-black/75 text-white hover:bg-black cursor-pointer"
+                    >
+                      <X className="w-3 h-3" />
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+
+          {/* Negative Prompt */}
+          <div className="space-y-1">
+            <label className="block text-xs font-medium text-neutral-600 dark:text-neutral-400">
+              Avoid / Exclude (Optional)
+            </label>
+            <input
+              type="text"
+              value={negativePrompt}
+              onChange={(e) => setNegativePrompt(e.target.value)}
+              placeholder="e.g. blurry, glare, lens flare, text watermark, distortion"
+              className="w-full rounded-lg border border-neutral-200 dark:border-white/10 bg-neutral-50 dark:bg-[#0E1116] px-3 py-2 text-xs text-neutral-900 dark:text-white placeholder:text-neutral-400 focus:outline-none focus:border-[#E5A93B]"
+            />
+          </div>
+
           {error && (
             <div className="rounded-lg border border-red-500/30 bg-red-500/10 p-3 space-y-2 text-xs text-red-700 dark:text-red-300">
               <div className="flex items-start gap-2.5">
@@ -452,7 +549,7 @@ export function ImageStudio({
               </div>
               <button
                 type="button"
-                onClick={handleSubmit}
+                onClick={handleGenerate}
                 disabled={isLoading || !prompt.trim()}
                 className="text-xs font-semibold text-red-700 dark:text-red-200 underline hover:opacity-80 cursor-pointer"
               >
@@ -463,20 +560,20 @@ export function ImageStudio({
 
           <button
             type="button"
-            onClick={handleSubmit}
+            onClick={handleGenerate}
             disabled={isLoading || !prompt.trim()}
             className="w-full py-2.5 px-4 rounded-lg bg-[#D97706] dark:bg-[#E5A93B] text-white dark:text-[#101216] text-sm font-semibold hover:opacity-90 disabled:opacity-40 transition-opacity inline-flex items-center justify-center gap-2 cursor-pointer"
           >
             {isLoading ? (
               <>
                 <Loader2 className="w-4 h-4 animate-spin" />
-                <span>Rendering Canvas...</span>
+                <span>Rendering {isNanoBanana ? imageSize : "1K"} Visual...</span>
               </>
             ) : (
               <>
                 <Wand2 className="w-4 h-4" />
                 <span>
-                  {mode === "generate" ? "Generate Image" : "Apply AI Edit"}
+                  Generate {isNanoBanana ? imageSize : "Fast"} Image
                 </span>
               </>
             )}
@@ -484,7 +581,7 @@ export function ImageStudio({
 
           <div className="pt-3 border-t border-neutral-200 dark:border-white/10 space-y-2">
             <p className="text-xs font-medium text-neutral-500 dark:text-neutral-400">
-              Craft recipes
+              4K Craft Recipes
             </p>
             <div className="space-y-1.5">
               {IMAGE_PROMPTS.map((recipe) => (
@@ -508,196 +605,200 @@ export function ImageStudio({
               <div className="flex items-center gap-2 text-xs text-neutral-500 dark:text-neutral-400 min-w-0">
                 <ImageIcon className="w-4 h-4 shrink-0" />
                 <span className="font-medium text-neutral-800 dark:text-neutral-200 truncate">
-                  {activeImage ? activeImage.title : "Studio Light-Table"}
+                  {activeFrame ? activeFrame.title : "4K Studio Light-Table"}
                 </span>
+                {activeFrame && (
+                  <>
+                    <span aria-hidden="true">·</span>
+                    <span className="font-mono tabular-nums whitespace-nowrap">
+                      {activeFrame.resolution} · {activeFrame.aspectRatio}
+                    </span>
+                  </>
+                )}
               </div>
 
-              {activeImage && (
+              {activeFrame && (
                 <div className="flex items-center gap-1.5 flex-wrap">
                   <button
                     type="button"
-                    onClick={() => setShowAdjustPanel((v) => !v)}
-                    className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium transition-colors cursor-pointer ${
-                      showAdjustPanel
-                        ? "bg-amber-600/15 text-amber-800 dark:bg-[#E5A93B]/15 dark:text-[#E5A93B]"
-                        : "text-neutral-600 dark:text-neutral-300 hover:bg-neutral-100 dark:hover:bg-white/10"
-                    }`}
+                    onClick={() =>
+                      onOpenInEditor(
+                        activeFrame.dataUrl,
+                        activeFrame.mimeType,
+                        activeFrame.title
+                      )
+                    }
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-amber-600/15 text-amber-800 dark:bg-[#E5A93B]/20 dark:text-[#E5A93B] hover:opacity-90 transition-opacity whitespace-nowrap shrink-0 cursor-pointer"
                   >
-                    <Sliders className="w-3.5 h-3.5" />
-                    <span>Color Grade</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={useActiveAsEditSource}
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium text-neutral-600 dark:text-neutral-300 hover:bg-neutral-100 dark:hover:bg-white/10 transition-colors cursor-pointer"
-                  >
-                    <Wand2 className="w-3.5 h-3.5" />
-                    <span>Iterate Edit</span>
+                    <SlidersHorizontal className="w-3.5 h-3.5" />
+                    <span>Open in Image Editor</span>
                   </button>
                   <button
                     type="button"
                     onClick={() =>
                       onSendToAnalyze(
-                        activeImage.dataUrl,
-                        activeImage.mimeType,
-                        `${activeImage.title}.png`
+                        activeFrame.dataUrl,
+                        activeFrame.mimeType,
+                        `${activeFrame.title}.png`
                       )
                     }
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium text-neutral-600 dark:text-neutral-300 hover:bg-neutral-100 dark:hover:bg-white/10 transition-colors cursor-pointer"
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium text-neutral-600 dark:text-neutral-300 hover:bg-neutral-100 dark:hover:bg-white/10 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
                   >
                     <ScanSearch className="w-3.5 h-3.5" />
                     <span>Analyze</span>
                   </button>
                   <button
                     type="button"
-                    onClick={handleExportAdjustedPng}
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-neutral-900 dark:bg-white text-white dark:text-neutral-950 hover:opacity-90 transition-opacity cursor-pointer"
+                    onClick={handleDownloadActive}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-neutral-900 dark:bg-white text-white dark:text-neutral-950 hover:opacity-90 transition-opacity whitespace-nowrap shrink-0 cursor-pointer"
                   >
                     <Download className="w-3.5 h-3.5" />
-                    <span>Export PNG</span>
+                    <span>Download</span>
                   </button>
                 </div>
               )}
             </div>
 
-            <div className="min-h-[420px] sm:min-h-[500px] bg-neutral-100/70 dark:bg-[#0A0C0F] flex items-center justify-center p-6">
+            <div className="min-h-[440px] sm:min-h-[540px] bg-neutral-100/70 dark:bg-[#0A0C0F] flex items-center justify-center p-6">
               {isLoading ? (
                 <div className="text-center space-y-3">
                   <Loader2 className="w-8 h-8 animate-spin text-[#E5A93B] mx-auto" />
                   <p className="text-sm font-medium text-neutral-700 dark:text-neutral-300">
-                    Rendering high-resolution visual...
+                    Synthesizing high-detail {isNanoBanana ? imageSize : "1K"} visual...
                   </p>
                   <p className="text-xs text-neutral-500">
-                    Metis Vision · Aspect: {aspectRatio}
+                    {model} · Aspect {aspectRatio}
                   </p>
                 </div>
-              ) : activeImage ? (
+              ) : activeFrame ? (
                 <div className="flex flex-col items-center gap-4 w-full">
                   <img
-                    src={activeImage.dataUrl}
-                    alt={activeImage.title}
+                    src={activeFrame.dataUrl}
+                    alt={activeFrame.title}
                     referrerPolicy="no-referrer"
-                    style={{
-                      filter: filterCss,
-                      transform: `rotate(${adjustments.rotate}deg)`,
-                    }}
-                    className="max-h-[480px] max-w-full rounded-lg object-contain transition-transform duration-200"
+                    className="max-h-[520px] max-w-full rounded-lg object-contain shadow-xl"
                   />
-                  {activeImage.caption && (
-                    <p className="text-xs text-neutral-500 dark:text-neutral-400 max-w-xl text-center">
-                      {activeImage.caption}
+                  {activeFrame.caption && (
+                    <p className="text-xs text-neutral-600 dark:text-neutral-400 max-w-2xl text-center">
+                      {activeFrame.caption}
                     </p>
+                  )}
+                  {activeFrame.fallbackNotice && (
+                    <p className="text-[11px] text-amber-800 dark:text-amber-300/90 max-w-2xl text-center">
+                      {activeFrame.fallbackNotice}
+                    </p>
+                  )}
+                  {activeFrame.sources && activeFrame.sources.length > 0 && (
+                    <div className="flex flex-wrap items-center justify-center gap-3 text-[11px] text-neutral-500">
+                      <span>Grounded sources:</span>
+                      {activeFrame.sources.map((src) => (
+                        <a
+                          key={src.uri}
+                          href={src.uri}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="inline-flex items-center gap-1 text-amber-700 dark:text-[#E5A93B] hover:underline"
+                        >
+                          <span className="truncate max-w-[180px]">
+                            {src.title}
+                          </span>
+                          <ExternalLink className="w-3 h-3 shrink-0" />
+                        </a>
+                      ))}
+                    </div>
                   )}
                 </div>
               ) : (
                 <div className="max-w-xl w-full space-y-6 text-center">
                   <div className="space-y-1.5">
-                    <p className="font-editorial text-xl text-neutral-800 dark:text-neutral-200">
-                      Start from a prompt, upload a photo, or inspect a studio plate
+                    <p className="font-editorial text-xl text-neutral-800 dark:text-neutral-200 text-balance">
+                      Generate 4K studio visuals or launch the Pro Image Editor
                     </p>
                     <p className="text-xs text-neutral-500 dark:text-neutral-400">
-                      Select any reference below to test non-destructive color
-                      grading, rotation, PNG export, or AI editing immediately.
+                      Create high-resolution photography and artwork here, then
+                      send any frame straight into the dedicated Image Editor
+                      for AI glare removal, reflection removal, 4K upscaling,
+                      and color grading.
                     </p>
                   </div>
 
                   <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-left">
                     {CURATED_STUDIO_VISUALS.map((vis) => (
-                      <button
+                      <div
                         key={vis.title}
-                        type="button"
-                        onClick={() =>
-                          loadSampleIntoCanvas(vis.imageUrl, vis.title, vis.prompt)
-                        }
-                        className="group rounded-lg overflow-hidden border border-neutral-200 dark:border-white/10 bg-white dark:bg-[#14181F] hover:border-amber-600/50 dark:hover:border-[#E5A93B]/50 transition-colors cursor-pointer"
+                        className="rounded-lg overflow-hidden border border-neutral-200 dark:border-white/10 bg-white dark:bg-[#14181F] flex flex-col"
                       >
                         <div className="aspect-[4/3] overflow-hidden">
                           <img
                             src={vis.imageUrl}
                             alt={vis.title}
                             referrerPolicy="no-referrer"
-                            className="w-full h-full object-cover group-hover:scale-[1.03] transition-transform duration-200"
+                            className="w-full h-full object-cover"
                           />
                         </div>
-                        <div className="p-2.5">
-                          <p className="text-xs font-medium text-neutral-800 dark:text-neutral-200 truncate">
-                            {vis.title}
-                          </p>
-                          <p className="text-[11px] text-neutral-500 truncate">
-                            Load on light-table
-                          </p>
+                        <div className="p-2.5 flex-1 flex flex-col justify-between gap-2">
+                          <div>
+                            <p className="text-xs font-medium text-neutral-800 dark:text-neutral-200 truncate">
+                              {vis.title}
+                            </p>
+                            <p className="text-[11px] text-neutral-500 truncate">
+                              {vis.subtitle}
+                            </p>
+                          </div>
+                          <div className="flex items-center gap-2 text-[11px]">
+                            <button
+                              type="button"
+                              onClick={() => setPrompt(vis.prompt)}
+                              className="text-amber-700 dark:text-[#E5A93B] font-medium hover:underline cursor-pointer"
+                            >
+                              Use Prompt
+                            </button>
+                            <span className="text-neutral-400" aria-hidden="true">
+                              ·
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                loadSampleToEditor(vis.imageUrl, vis.title)
+                              }
+                              className="text-neutral-600 dark:text-neutral-300 hover:underline cursor-pointer"
+                            >
+                              Edit Photo
+                            </button>
+                          </div>
                         </div>
-                      </button>
+                      </div>
                     ))}
                   </div>
                 </div>
               )}
             </div>
 
-            {/* Non-destructive Studio Color Grading Bar */}
-            {activeImage && showAdjustPanel && (
-              <div className="p-5 border-t border-neutral-200 dark:border-white/10 bg-neutral-50/70 dark:bg-[#0F1217] space-y-4">
-                <div className="flex items-center justify-between">
-                  <span className="text-xs font-semibold text-neutral-700 dark:text-neutral-300">
-                    Non-Destructive Studio Grading
-                  </span>
-                  <div className="flex items-center gap-3">
-                    <button
-                      type="button"
-                      onClick={() =>
-                        setAdjustments((prev) => ({
-                          ...prev,
-                          rotate: (prev.rotate + 90) % 360,
-                        }))
-                      }
-                      className="inline-flex items-center gap-1 text-xs text-neutral-600 dark:text-neutral-400 hover:text-neutral-900 dark:hover:text-white cursor-pointer"
-                    >
-                      <RotateCw className="w-3.5 h-3.5" />
-                      <span>Rotate 90°</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setAdjustments(DEFAULT_ADJUSTMENTS)}
-                      className="text-xs text-amber-700 dark:text-[#E5A93B] hover:underline cursor-pointer"
-                    >
-                      Reset
-                    </button>
-                  </div>
-                </div>
-
-                <div className="grid grid-cols-2 sm:grid-cols-5 gap-4 text-xs">
-                  {(
-                    [
-                      { key: "brightness", label: "Exposure", min: 50, max: 160 },
-                      { key: "contrast", label: "Contrast", min: 50, max: 180 },
-                      { key: "saturate", label: "Saturation", min: 0, max: 200 },
-                      { key: "sepia", label: "Warmth", min: 0, max: 100 },
-                      { key: "grayscale", label: "Monochrome", min: 0, max: 100 },
-                    ] as const
-                  ).map((slider) => (
-                    <label key={slider.key} className="space-y-1.5">
-                      <div className="flex items-center justify-between text-neutral-600 dark:text-neutral-400">
-                        <span>{slider.label}</span>
-                        <span className="font-mono tabular-nums text-[11px]">
-                          {adjustments[slider.key]}%
-                        </span>
-                      </div>
-                      <input
-                        type="range"
-                        min={slider.min}
-                        max={slider.max}
-                        value={adjustments[slider.key]}
-                        onChange={(e) =>
-                          setAdjustments((prev) => ({
-                            ...prev,
-                            [slider.key]: Number(e.target.value),
-                          }))
-                        }
-                        className="w-full accent-[#E5A93B]"
-                      />
-                    </label>
-                  ))}
-                </div>
+            {/* Session Filmstrip */}
+            {frames.length > 1 && (
+              <div className="px-5 py-3 border-t border-neutral-200 dark:border-white/10 bg-neutral-50/70 dark:bg-[#0F1217] flex items-center gap-2.5 overflow-x-auto">
+                <span className="text-[11px] font-medium text-neutral-500 shrink-0">
+                  Session Frames
+                </span>
+                {frames.map((frame) => (
+                  <button
+                    key={frame.id}
+                    type="button"
+                    onClick={() => setActiveFrameId(frame.id)}
+                    className={`relative w-16 h-12 rounded-md overflow-hidden border-2 shrink-0 transition-colors cursor-pointer ${
+                      frame.id === activeFrame?.id
+                        ? "border-amber-600 dark:border-[#E5A93B]"
+                        : "border-transparent opacity-70 hover:opacity-100"
+                    }`}
+                  >
+                    <img
+                      src={frame.dataUrl}
+                      alt={frame.title}
+                      referrerPolicy="no-referrer"
+                      className="w-full h-full object-cover"
+                    />
+                  </button>
+                ))}
               </div>
             )}
           </div>

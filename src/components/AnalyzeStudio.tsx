@@ -1,11 +1,16 @@
 import {
   AlertCircle,
+  ArrowRight,
   Check,
   Copy,
   Download,
   FileCode2,
+  FileSpreadsheet,
+  FileText,
   Loader2,
+  Presentation,
   ScanSearch,
+  Send,
   Upload,
   Volume2,
   X,
@@ -31,16 +36,31 @@ interface AnalyzeStudioProps {
 }
 
 const ANALYSIS_LENSES = [
+  { id: "summary", label: "Executive Summary", desc: "Key points & takeaways" },
+  { id: "extract", label: "Structured Extract", desc: "Tables, fields & OCR" },
+  { id: "qa", label: "Document Q&A", desc: "Grounded file answers" },
   { id: "deep", label: "Deep Breakdown", desc: "Full multimodal inspection" },
-  { id: "extract", label: "Structured Extract", desc: "OCR, entities & tables" },
+  { id: "technical", label: "Technical Audit", desc: "Formulas, code & specs" },
   { id: "creative", label: "Creative Critique", desc: "Framing, tone & edits" },
-  { id: "technical", label: "Technical Audit", desc: "Code, diagrams & specs" },
   {
     id: "accessibility",
     label: "Alt & Transcript",
     desc: "WCAG descriptions & speech",
   },
 ];
+
+function getDocumentFormatMeta(filename: string): {
+  label: string;
+  kind: "pdf" | "docx" | "xlsx" | "pptx" | "other";
+} {
+  const ext = filename.toLowerCase().split(".").pop() || "";
+  if (ext === "pdf") return { label: "PDF Document", kind: "pdf" };
+  if (ext === "docx") return { label: "Word Document (.docx)", kind: "docx" };
+  if (ext === "xlsx") return { label: "Excel Workbook (.xlsx)", kind: "xlsx" };
+  if (ext === "pptx")
+    return { label: "PowerPoint Deck (.pptx)", kind: "pptx" };
+  return { label: "Document ready for analysis", kind: "other" };
+}
 
 export function AnalyzeStudio({
   incomingMedia,
@@ -51,14 +71,19 @@ export function AnalyzeStudio({
   const [file, setFile] = useState<File | null>(null);
   const [previewUrl, setPreviewUrl] = useState<string | null>(null);
   const [textContent, setTextContent] = useState("");
-  const [mode, setMode] = useState("deep");
-  const [model, setModel] = useState<TextModelId>("gemini-3.1-flash-lite");
+  const [mode, setMode] = useState("summary");
+  const [model, setModel] = useState<TextModelId>("gemini-4-hydrogen");
   const [question, setQuestion] = useState("");
   const [result, setResult] = useState<{
     analysis: string;
     model: string;
     fileName: string;
   } | null>(null);
+  const [qaHistory, setQaHistory] = useState<
+    Array<{ question: string; answer: string }>
+  >([]);
+  const [followUpQuestion, setFollowUpQuestion] = useState("");
+  const [isFollowingUp, setIsFollowingUp] = useState(false);
   const [isLoading, setIsLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
@@ -93,6 +118,7 @@ export function AnalyzeStudio({
     setFile(picked);
     setPreviewUrl(URL.createObjectURL(picked));
     setResult(null);
+    setQaHistory([]);
     setAudioUrl(null);
     setError(null);
     e.target.value = "";
@@ -106,6 +132,7 @@ export function AnalyzeStudio({
     setIsLoading(true);
     setError(null);
     setAudioUrl(null);
+    setQaHistory([]);
 
     try {
       const data = await analyzeMedia({
@@ -124,6 +151,33 @@ export function AnalyzeStudio({
       setError(err instanceof Error ? err.message : "Analysis failed.");
     } finally {
       setIsLoading(false);
+    }
+  };
+
+  const handleFollowUp = async () => {
+    if (!followUpQuestion.trim() || isFollowingUp) return;
+    if (sourceKind === "file" && !file) return;
+    if (sourceKind === "text" && !textContent.trim()) return;
+
+    const q = followUpQuestion.trim();
+    setFollowUpQuestion("");
+    setIsFollowingUp(true);
+    setError(null);
+
+    try {
+      const data = await analyzeMedia({
+        file: sourceKind === "file" ? file : null,
+        textContent: sourceKind === "text" ? textContent : undefined,
+        prompt: q,
+        mode: "qa",
+        model,
+        history: qaHistory,
+      });
+      setQaHistory((prev) => [...prev, { question: q, answer: data.analysis }]);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Follow-up failed.");
+    } finally {
+      setIsFollowingUp(false);
     }
   };
 
@@ -173,10 +227,11 @@ export function AnalyzeStudio({
         <section className="rounded-xl border border-neutral-200 dark:border-white/10 bg-white dark:bg-[#13161B] p-5 space-y-5">
           <div>
             <h2 className="font-editorial text-xl font-semibold text-neutral-900 dark:text-white">
-              Multimodal Analyze
+              Analyze Docs & Files
             </h2>
             <p className="text-xs text-neutral-500 dark:text-neutral-400 mt-0.5">
-              Inspect images, audio, video, PDFs, or source code
+              Summarize, extract tables, and ask grounded questions on PDF,
+              Word, Excel, PowerPoint & media
             </p>
           </div>
 
@@ -190,7 +245,7 @@ export function AnalyzeStudio({
                   : "text-neutral-600 dark:text-neutral-400"
               }`}
             >
-              Media / Document File
+              Document / Media File
             </button>
             <button
               type="button"
@@ -210,7 +265,7 @@ export function AnalyzeStudio({
               <input
                 ref={fileInputRef}
                 type="file"
-                accept="image/*,video/*,audio/*,.pdf,.txt,.md,.json,.csv,.ts,.tsx,.js,.py"
+                accept=".pdf,.docx,.xlsx,.pptx,application/pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,application/vnd.openxmlformats-officedocument.presentationml.presentation,image/*,video/*,audio/*,.txt,.md,.json,.csv,.ts,.tsx,.js,.py"
                 onChange={handleFilePick}
                 className="hidden"
               />
@@ -229,6 +284,7 @@ export function AnalyzeStudio({
                         onClick={() => {
                           setFile(null);
                           setPreviewUrl(null);
+                          setQaHistory([]);
                         }}
                         className="text-neutral-400 hover:text-red-500 cursor-pointer"
                       >
@@ -257,10 +313,26 @@ export function AnalyzeStudio({
                         className="w-full h-10"
                       />
                     ) : (
-                      <div className="py-6 flex flex-col items-center gap-1.5 text-xs text-neutral-500">
-                        <FileCode2 className="w-6 h-6" />
-                        <span>{file.type || "Document ready for analysis"}</span>
-                      </div>
+                      (() => {
+                        const meta = getDocumentFormatMeta(file.name);
+                        return (
+                          <div className="py-5 flex flex-col items-center gap-1.5 text-xs text-neutral-600 dark:text-neutral-300">
+                            {meta.kind === "xlsx" ? (
+                              <FileSpreadsheet className="w-6 h-6 text-emerald-600 dark:text-emerald-400" />
+                            ) : meta.kind === "pptx" ? (
+                              <Presentation className="w-6 h-6 text-amber-700 dark:text-[#E5A93B]" />
+                            ) : meta.kind === "pdf" || meta.kind === "docx" ? (
+                              <FileText className="w-6 h-6 text-amber-700 dark:text-[#E5A93B]" />
+                            ) : (
+                              <FileCode2 className="w-6 h-6 text-neutral-500" />
+                            )}
+                            <span className="font-medium">{meta.label}</span>
+                            <span className="text-[11px] text-neutral-500">
+                              Grounded via gemini-4-hydrogen
+                            </span>
+                          </div>
+                        );
+                      })()
                     )}
                   </div>
                 </div>
@@ -272,10 +344,10 @@ export function AnalyzeStudio({
                 >
                   <Upload className="w-5 h-5" />
                   <span className="font-medium text-neutral-800 dark:text-neutral-200">
-                    Upload image, video, audio, PDF, or code
+                    Upload PDF, Word (.docx), Excel (.xlsx), PowerPoint (.pptx), or media
                   </span>
                   <span className="text-[11px] text-neutral-500">
-                    Videos & large files automatically use the Files API
+                    Large files & videos automatically route through the Files API
                   </span>
                 </button>
               )}
@@ -344,10 +416,6 @@ export function AnalyzeStudio({
                 </option>
                 <option value="gemini-3.1-flash-lite">
                   Metis Swift (Fast)
-                </option>
-                <option value="gemini-4-neon">Metis Pro (STEM)</option>
-                <option value="gemini-4-carbon">
-                  Metis Deep (Audit)
                 </option>
               </select>
             </div>
@@ -468,17 +536,63 @@ export function AnalyzeStudio({
                 </p>
               </div>
             ) : result ? (
-              <MarkdownRenderer content={result.analysis} />
+              <div className="space-y-6">
+                <MarkdownRenderer content={result.analysis} />
+
+                {/* Interactive Follow-Up Q&A Grounded in Uploaded Document */}
+                <div className="pt-4 border-t border-neutral-200 dark:border-white/10 space-y-3">
+                  <p className="text-xs font-semibold text-neutral-800 dark:text-neutral-200">
+                    Ask Follow-Up Questions on {result.fileName}
+                  </p>
+                  {qaHistory.map((turn, idx) => (
+                    <div
+                      key={idx}
+                      className="rounded-lg border border-neutral-200 dark:border-white/10 bg-neutral-50 dark:bg-[#0D1014] p-4 space-y-2"
+                    >
+                      <p className="text-xs font-semibold text-amber-800 dark:text-[#E5A93B] flex items-center gap-1.5">
+                        <ArrowRight className="w-3.5 h-3.5" />
+                        <span>{turn.question}</span>
+                      </p>
+                      <MarkdownRenderer content={turn.answer} />
+                    </div>
+                  ))}
+                  <div className="flex gap-2">
+                    <input
+                      type="text"
+                      value={followUpQuestion}
+                      onChange={(e) => setFollowUpQuestion(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter") handleFollowUp();
+                      }}
+                      placeholder="Ask a specific question grounded in this uploaded file..."
+                      className="flex-1 rounded-lg border border-neutral-200 dark:border-white/10 bg-neutral-50 dark:bg-[#0E1116] px-3 py-2 text-xs text-neutral-900 dark:text-white focus:outline-none focus:border-[#E5A93B]"
+                    />
+                    <button
+                      type="button"
+                      onClick={handleFollowUp}
+                      disabled={isFollowingUp || !followUpQuestion.trim()}
+                      className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-neutral-900 dark:bg-white text-white dark:text-neutral-950 text-xs font-semibold disabled:opacity-40 cursor-pointer"
+                    >
+                      {isFollowingUp ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      ) : (
+                        <Send className="w-3.5 h-3.5" />
+                      )}
+                      <span>Ask</span>
+                    </button>
+                  </div>
+                </div>
+              </div>
             ) : (
               <div className="py-24 max-w-md mx-auto text-center space-y-2.5">
                 <ScanSearch className="w-8 h-8 mx-auto text-neutral-400 dark:text-neutral-600" />
                 <p className="font-editorial text-xl text-neutral-800 dark:text-neutral-200">
-                  Drop any artifact to begin inspection
+                  Drop a document or artifact to begin
                 </p>
                 <p className="text-xs text-neutral-500 dark:text-neutral-400 leading-relaxed">
-                  Metis inspects photographs, architectural plans, MP4 clips,
-                  voice memos, PDFs, and source code using structured analytical
-                  lenses.
+                  Metis analyzes PDFs, Word docs (.docx), Excel workbooks
+                  (.xlsx), PowerPoint decks (.pptx), photos, videos, audio, and
+                  source code using <span className="font-mono">gemini-4-hydrogen</span>.
                 </p>
               </div>
             )}

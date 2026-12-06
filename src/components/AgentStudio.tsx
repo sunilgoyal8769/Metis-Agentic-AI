@@ -357,12 +357,6 @@ export function AgentStudio({
                     <option value="gemini-3.1-flash-lite">
                       Metis Swift — Rapid Loops
                     </option>
-                    <option value="gemini-4-neon">
-                      Metis Pro — Complex STEM
-                    </option>
-                    <option value="gemini-4-carbon">
-                      Metis Deep — Extended Audit
-                    </option>
                   </select>
                 </div>
 

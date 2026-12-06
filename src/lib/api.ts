@@ -16,6 +16,37 @@ export interface ApiErrorInfo {
   needsPaidKey?: boolean;
 }
 
+const RAW_API_BASE = (import.meta.env.VITE_API_BASE_URL || "").replace(
+  /\/+$/,
+  ""
+);
+
+function isNativeMobileRuntime(): boolean {
+  if (typeof window === "undefined") return false;
+  const proto = window.location.protocol;
+  if (proto === "capacitor:" || proto === "file:") return true;
+  const cap = (
+    window as unknown as {
+      Capacitor?: { isNativePlatform?: () => boolean };
+    }
+  ).Capacitor;
+  return Boolean(cap?.isNativePlatform?.());
+}
+
+const API_BASE = isNativeMobileRuntime() ? RAW_API_BASE : "";
+
+export function apiUrl(path: string): string {
+  return API_BASE ? `${API_BASE}${path}` : path;
+}
+
+export function getClientTimeZone(): string {
+  try {
+    return Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
+  } catch {
+    return "UTC";
+  }
+}
+
 async function parseJsonResponse<T>(
   res: Response,
   fallbackMessage: string
@@ -122,23 +153,34 @@ export async function streamMetisChat(
   },
   signal?: AbortSignal
 ): Promise<void> {
-  const response = await fetch("/api/chat/stream", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      ...params,
-      messages: params.messages.map((m) => ({
-        role: m.role,
-        text: m.text,
-        attachments: m.attachments?.map((a) => ({
-          mimeType: a.mimeType,
-          data: a.data,
-          name: a.name,
+  let response: Response;
+  try {
+    response = await fetch(apiUrl("/api/chat/stream"), {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        ...params,
+        clientTimeZone: getClientTimeZone(),
+        messages: params.messages.map((m) => ({
+          role: m.role,
+          text: m.text,
+          attachments: m.attachments?.map((a) => ({
+            mimeType: a.mimeType,
+            data: a.data,
+            name: a.name,
+          })),
         })),
-      })),
-    }),
-    signal,
-  });
+      }),
+      signal,
+    });
+  } catch (err) {
+    if ((err as Error).name === "AbortError") throw err;
+    callbacks.onError({
+      message:
+        "Unable to reach the Metis server. Check your connection and try again.",
+    });
+    return;
+  }
 
   if (!response.ok || !response.body) {
     const raw = await response.text().catch(() => "");
@@ -147,7 +189,7 @@ export async function streamMetisChat(
       message =
         "API endpoint not found on this deployment. Redeploy with the latest vercel.json and /api function.";
     } else if (!message) {
-      message = "Stream request failed.";
+      message = `Stream request failed (HTTP ${response.status}).`;
     }
     callbacks.onError({ message: message.slice(0, 260) });
     return;
@@ -156,43 +198,79 @@ export async function streamMetisChat(
   const reader = response.body.getReader();
   const decoder = new TextDecoder();
   let buffer = "";
+  let receivedChunk = false;
+  let terminalHandled = false;
+
+  const processBlock = (block: string): boolean => {
+    const dataLines = block
+      .split("\n")
+      .filter((line) => line.startsWith("data: "))
+      .map((line) => line.slice(6));
+    if (dataLines.length === 0) return false;
+    const rawJson = dataLines.join("\n").trim();
+    if (!rawJson) return false;
+    try {
+      const event = JSON.parse(rawJson);
+      if (event.type === "chunk" && typeof event.text === "string") {
+        receivedChunk = true;
+        callbacks.onChunk(event.text);
+      } else if (event.type === "grounding" && Array.isArray(event.sources)) {
+        callbacks.onGrounding(event.sources);
+      } else if (event.type === "error") {
+        terminalHandled = true;
+        callbacks.onError({
+          message: event.message || "Generation error.",
+          needsPaidKey: Boolean(event.needsPaidKey),
+        });
+        return true;
+      } else if (event.type === "done") {
+        terminalHandled = true;
+        if (!receivedChunk) {
+          callbacks.onError({
+            message:
+              "Metis returned an empty response. Please click Try Again.",
+          });
+        } else {
+          callbacks.onDone();
+        }
+        return true;
+      }
+    } catch {
+      // Skip malformed JSON frame
+    }
+    return false;
+  };
 
   while (true) {
     const { done, value } = await reader.read();
     if (done) break;
-    buffer += decoder.decode(value, { stream: true });
+    buffer += decoder.decode(value, { stream: true }).replace(/\r\n/g, "\n");
 
-    const lines = buffer.split("\n\n");
-    buffer = lines.pop() ?? "";
+    const blocks = buffer.split("\n\n");
+    buffer = blocks.pop() ?? "";
 
-    for (const block of lines) {
-      const dataLine = block
-        .split("\n")
-        .find((line) => line.startsWith("data: "));
-      if (!dataLine) continue;
-      try {
-        const event = JSON.parse(dataLine.slice(6));
-        if (event.type === "chunk" && typeof event.text === "string") {
-          callbacks.onChunk(event.text);
-        } else if (event.type === "grounding" && Array.isArray(event.sources)) {
-          callbacks.onGrounding(event.sources);
-        } else if (event.type === "error") {
-          callbacks.onError({
-            message: event.message || "Generation error.",
-            needsPaidKey: Boolean(event.needsPaidKey),
-          });
-          return;
-        } else if (event.type === "done") {
-          callbacks.onDone();
-          return;
-        }
-      } catch {
-        // Skip partial JSON frames
-      }
+    for (const block of blocks) {
+      if (processBlock(block)) return;
     }
   }
 
-  callbacks.onDone();
+  // Flush any trailing SSE frame left without a closing double newline
+  const remaining = (buffer + decoder.decode()).replace(/\r\n/g, "\n").trim();
+  if (remaining) {
+    for (const block of remaining.split("\n\n")) {
+      if (processBlock(block)) return;
+    }
+  }
+
+  if (!terminalHandled) {
+    if (!receivedChunk) {
+      callbacks.onError({
+        message: "Connection closed before a response was received. Please try again.",
+      });
+    } else {
+      callbacks.onDone();
+    }
+  }
 }
 
 export async function generateSpeech(payload: {
@@ -208,7 +286,7 @@ export async function generateSpeech(payload: {
   speaker2Voice?: string;
   speaker2Style?: string;
 }): Promise<{ audioBase64: string; mimeType: string; model: string }> {
-  const res = await fetch("/api/audio/tts", {
+  const res = await fetch(apiUrl("/api/audio/tts"), {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(payload),
@@ -236,7 +314,7 @@ export async function transcribeAudio(payload: {
   form.append("includeTimestamps", String(payload.includeTimestamps));
   form.append("includeSummary", String(payload.includeSummary));
 
-  const res = await fetch("/api/audio/transcribe", {
+  const res = await fetch(apiUrl("/api/audio/transcribe"), {
     method: "POST",
     body: form,
   });
@@ -256,7 +334,7 @@ export async function generateMusic(payload: {
   lyrics: string;
   model: string;
 }> {
-  const res = await fetch("/api/audio/music", {
+  const res = await fetch(apiUrl("/api/audio/music"), {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(payload),
@@ -269,12 +347,49 @@ export async function generateMusic(payload: {
   }>(res, "Music generation failed.");
 }
 
+export type AiImageEditorToolId =
+  | "enhance"
+  | "upscale_4k"
+  | "remove_glare"
+  | "remove_reflection"
+  | "recover_shadows"
+  | "denoise_deblur"
+  | "portrait_retouch"
+  | "remove_bg"
+  | "studio_relight"
+  | "colorize"
+  | "remove_object"
+  | "custom";
+
+export async function enhanceImagePrompt(payload: {
+  prompt: string;
+  style?: string;
+  aspectRatio?: string;
+}): Promise<{ enhancedPrompt: string }> {
+  const res = await fetch(apiUrl("/api/image/enhance-prompt"), {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  return parseJsonResponse<{ enhancedPrompt: string }>(
+    res,
+    "Prompt enhancement failed."
+  );
+}
+
 export async function generateOrEditImage(payload: {
   prompt: string;
   model: "gemini-3.1-flash-lite-image" | "gemini-nano-banana-2.1";
   aspectRatio: string;
-  imageSize?: string;
+  imageSize?: "1K" | "2K" | "4K" | string;
+  negativePrompt?: string;
+  stylePreset?: string;
+  useWebSearch?: boolean;
+  useImageSearch?: boolean;
+  aiTool?: AiImageEditorToolId | "";
   sourceImage?: { data: string; mimeType: string };
+  maskImage?: { data: string; mimeType: string };
+  referenceImages?: Array<{ data: string; mimeType: string }>;
   previousInteractionId?: string;
 }): Promise<{
   imageBase64?: string;
@@ -283,8 +398,12 @@ export async function generateOrEditImage(payload: {
   caption: string;
   interactionId?: string;
   model: string;
+  resolution?: string;
+  sources?: GroundingSource[];
+  nativeRaster?: boolean;
+  fallbackNotice?: string;
 }> {
-  const res = await fetch("/api/image/generate", {
+  const res = await fetch(apiUrl("/api/image/generate"), {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(payload),
@@ -296,7 +415,28 @@ export async function generateOrEditImage(payload: {
     caption: string;
     interactionId?: string;
     model: string;
+    resolution?: string;
+    sources?: GroundingSource[];
+    nativeRaster?: boolean;
+    fallbackNotice?: string;
   }>(res, "Image generation failed.");
+}
+
+export async function enhanceVideoPrompt(payload: {
+  prompt: string;
+  aspectRatio: "16:9" | "9:16";
+  style?: string;
+  cameraMotion?: string;
+}): Promise<{ enhancedPrompt: string }> {
+  const res = await fetch(apiUrl("/api/video/enhance-prompt"), {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  return parseJsonResponse<{ enhancedPrompt: string }>(
+    res,
+    "Video prompt enhancement failed."
+  );
 }
 
 export async function generateOrEditVideo(payload: {
@@ -305,9 +445,12 @@ export async function generateOrEditVideo(payload: {
   aspectRatio: "16:9" | "9:16";
   duration: string;
   resolution: "360p" | "720p" | "1080p" | "4k";
+  stylePreset?: string;
+  cameraMotion?: string;
   videoFile?: File | null;
   referenceImages?: File[];
   previousInteractionId?: string;
+  isNativeInteraction?: boolean;
   onProgress?: (status: string, elapsedSec: number) => void;
   signal?: AbortSignal;
 }): Promise<{
@@ -315,6 +458,8 @@ export async function generateOrEditVideo(payload: {
   mimeType?: string;
   blueprint?: VideoBlueprint;
   interactionId?: string;
+  isNativeInteraction?: boolean;
+  fallbackNotice?: string;
   model: string;
 }> {
   const form = new FormData();
@@ -325,8 +470,17 @@ export async function generateOrEditVideo(payload: {
   form.append("aspectRatio", payload.aspectRatio);
   form.append("duration", payload.duration);
   form.append("resolution", payload.resolution);
+  if (payload.stylePreset) {
+    form.append("stylePreset", payload.stylePreset);
+  }
+  if (payload.cameraMotion) {
+    form.append("cameraMotion", payload.cameraMotion);
+  }
   if (payload.previousInteractionId) {
     form.append("previousInteractionId", payload.previousInteractionId);
+  }
+  if (typeof payload.isNativeInteraction === "boolean") {
+    form.append("isNativeInteraction", String(payload.isNativeInteraction));
   }
   if (payload.videoFile) {
     form.append("video", payload.videoFile);
@@ -337,7 +491,7 @@ export async function generateOrEditVideo(payload: {
     }
   }
 
-  const res = await fetch("/api/video/generate", {
+  const res = await fetch(apiUrl("/api/video/generate"), {
     method: "POST",
     body: form,
     signal: payload.signal,
@@ -347,6 +501,8 @@ export async function generateOrEditVideo(payload: {
     mimeType?: string;
     blueprint?: VideoBlueprint;
     interactionId?: string;
+    isNativeInteraction?: boolean;
+    fallbackNotice?: string;
     model?: string;
   }>(res, "Video generation failed.");
 
@@ -354,6 +510,8 @@ export async function generateOrEditVideo(payload: {
     return {
       blueprint: data.blueprint as VideoBlueprint,
       interactionId: data.interactionId,
+      isNativeInteraction: Boolean(data.isNativeInteraction),
+      fallbackNotice: data.fallbackNotice,
       model: data.model || "metis-cinema",
     };
   }
@@ -362,7 +520,9 @@ export async function generateOrEditVideo(payload: {
     videoBase64: data.videoBase64,
     mimeType: data.mimeType || "video/mp4",
     interactionId: data.interactionId,
-    model: data.model || "metis-cinema",
+    isNativeInteraction: Boolean(data.isNativeInteraction),
+    fallbackNotice: data.fallbackNotice,
+    model: data.model || "gemini-omni-1.2-flash",
   };
 }
 
@@ -372,6 +532,7 @@ export async function analyzeMedia(payload: {
   prompt: string;
   mode: string;
   model: TextModelId;
+  history?: Array<{ question: string; answer: string }>;
 }): Promise<{
   analysis: string;
   model: string;
@@ -384,8 +545,12 @@ export async function analyzeMedia(payload: {
   form.append("prompt", payload.prompt);
   form.append("mode", payload.mode);
   form.append("model", payload.model);
+  form.append("clientTimeZone", getClientTimeZone());
+  if (payload.history && payload.history.length > 0) {
+    form.append("history", JSON.stringify(payload.history));
+  }
 
-  const res = await fetch("/api/analyze", {
+  const res = await fetch(apiUrl("/api/analyze"), {
     method: "POST",
     body: form,
   });
@@ -425,10 +590,13 @@ export async function runMetisAgent(
   },
   signal?: AbortSignal
 ): Promise<void> {
-  const response = await fetch("/api/agent/run", {
+  const response = await fetch(apiUrl("/api/agent/run"), {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(params),
+    body: JSON.stringify({
+      ...params,
+      clientTimeZone: getClientTimeZone(),
+    }),
     signal,
   });
 
@@ -448,56 +616,76 @@ export async function runMetisAgent(
   const reader = response.body.getReader();
   const decoder = new TextDecoder();
   let buffer = "";
+  let terminalHandled = false;
+
+  const processBlock = (block: string): boolean => {
+    const dataLines = block
+      .split("\n")
+      .filter((line) => line.startsWith("data: "))
+      .map((line) => line.slice(6));
+    if (dataLines.length === 0) return false;
+    const rawJson = dataLines.join("\n").trim();
+    if (!rawJson) return false;
+    try {
+      const event = JSON.parse(rawJson);
+      if (event.type === "plan" && Array.isArray(event.tasks)) {
+        callbacks.onPlan(event.tasks);
+      } else if (event.type === "step" && event.step) {
+        callbacks.onStep(event.step);
+      } else if (event.type === "memory_saved" && event.memory) {
+        callbacks.onMemorySaved(event.memory);
+      } else if (event.type === "handoff" && event.handoff) {
+        callbacks.onHandoff(event.handoff);
+      } else if (event.type === "grounding" && Array.isArray(event.sources)) {
+        callbacks.onGrounding(event.sources);
+      } else if (event.type === "final" && typeof event.text === "string") {
+        callbacks.onFinal(event.text);
+      } else if (event.type === "reflection") {
+        callbacks.onReflection(
+          event.reflectionSummary || "",
+          Array.isArray(event.learnedMemories) ? event.learnedMemories : []
+        );
+      } else if (event.type === "error") {
+        terminalHandled = true;
+        callbacks.onError({
+          message: event.message || "Agent execution failed.",
+          needsPaidKey: Boolean(event.needsPaidKey),
+        });
+        return true;
+      } else if (event.type === "done") {
+        terminalHandled = true;
+        callbacks.onDone();
+        return true;
+      }
+    } catch {
+      // Ignore incomplete SSE chunks
+    }
+    return false;
+  };
 
   while (true) {
     const { done, value } = await reader.read();
     if (done) break;
-    buffer += decoder.decode(value, { stream: true });
+    buffer += decoder.decode(value, { stream: true }).replace(/\r\n/g, "\n");
 
     const blocks = buffer.split("\n\n");
     buffer = blocks.pop() ?? "";
 
     for (const block of blocks) {
-      const dataLine = block
-        .split("\n")
-        .find((line) => line.startsWith("data: "));
-      if (!dataLine) continue;
-      try {
-        const event = JSON.parse(dataLine.slice(6));
-        if (event.type === "plan" && Array.isArray(event.tasks)) {
-          callbacks.onPlan(event.tasks);
-        } else if (event.type === "step" && event.step) {
-          callbacks.onStep(event.step);
-        } else if (event.type === "memory_saved" && event.memory) {
-          callbacks.onMemorySaved(event.memory);
-        } else if (event.type === "handoff" && event.handoff) {
-          callbacks.onHandoff(event.handoff);
-        } else if (event.type === "grounding" && Array.isArray(event.sources)) {
-          callbacks.onGrounding(event.sources);
-        } else if (event.type === "final" && typeof event.text === "string") {
-          callbacks.onFinal(event.text);
-        } else if (event.type === "reflection") {
-          callbacks.onReflection(
-            event.reflectionSummary || "",
-            Array.isArray(event.learnedMemories) ? event.learnedMemories : []
-          );
-        } else if (event.type === "error") {
-          callbacks.onError({
-            message: event.message || "Agent execution failed.",
-            needsPaidKey: Boolean(event.needsPaidKey),
-          });
-          return;
-        } else if (event.type === "done") {
-          callbacks.onDone();
-          return;
-        }
-      } catch {
-        // Ignore incomplete SSE chunks
-      }
+      if (processBlock(block)) return;
     }
   }
 
-  callbacks.onDone();
+  const remaining = (buffer + decoder.decode()).replace(/\r\n/g, "\n").trim();
+  if (remaining) {
+    for (const block of remaining.split("\n\n")) {
+      if (processBlock(block)) return;
+    }
+  }
+
+  if (!terminalHandled) {
+    callbacks.onDone();
+  }
 }
 
 export async function teachMetisFeedback(payload: {
@@ -509,7 +697,7 @@ export async function teachMetisFeedback(payload: {
   acknowledgment: string;
   memories: Array<{ category: MemoryCategory; content: string }>;
 }> {
-  const res = await fetch("/api/agent/reflect", {
+  const res = await fetch(apiUrl("/api/agent/reflect"), {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(payload),
@@ -518,4 +706,152 @@ export async function teachMetisFeedback(payload: {
     acknowledgment: string;
     memories: Array<{ category: MemoryCategory; content: string }>;
   }>(res, "Unable to save teaching feedback.");
+}
+
+export interface SemanticItemInput {
+  id: string;
+  title: string;
+  kind: "text" | "image" | "audio";
+  text?: string;
+  fileData?: string;
+  mimeType?: string;
+}
+
+export interface SemanticMatchResult {
+  id: string;
+  title: string;
+  kind: "text" | "image" | "audio";
+  score: number;
+  percent: number;
+}
+
+export async function matchSemanticItems(payload: {
+  query: {
+    text?: string;
+    fileData?: string;
+    mimeType?: string;
+  };
+  items: SemanticItemInput[];
+}): Promise<{
+  model: string;
+  dimensions: number;
+  results: SemanticMatchResult[];
+}> {
+  const res = await fetch(apiUrl("/api/search/match"), {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  return parseJsonResponse<{
+    model: string;
+    dimensions: number;
+    results: SemanticMatchResult[];
+  }>(res, "Semantic similarity matching failed.");
+}
+
+export interface DeepResearchProgressStep {
+  id: string;
+  type: string;
+  label: string;
+  detail?: string;
+}
+
+export interface DeepResearchStatusResponse {
+  id: string;
+  status: string;
+  fullOutput: string;
+  images: Array<{ dataUrl: string; mimeType: string }>;
+  steps: DeepResearchProgressStep[];
+  sources: GroundingSource[];
+  error?: string;
+}
+
+export async function startDeepResearch(payload: {
+  prompt: string;
+  collaborativePlanning?: boolean;
+  includeCharts?: boolean;
+  toolScope?: "all" | "google_search" | "url_context" | "code_execution";
+  previousInteractionId?: string;
+}): Promise<{ interactionId: string; status: string }> {
+  const res = await fetch(apiUrl("/api/research/start"), {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      ...payload,
+      clientTimeZone: getClientTimeZone(),
+    }),
+  });
+  return parseJsonResponse<{ interactionId: string; status: string }>(
+    res,
+    "Failed to start Deep Research."
+  );
+}
+
+export async function pollDeepResearch(
+  interactionId: string
+): Promise<DeepResearchStatusResponse> {
+  const res = await fetch(
+    apiUrl(`/api/research/status/${encodeURIComponent(interactionId)}`)
+  );
+  return parseJsonResponse<DeepResearchStatusResponse>(
+    res,
+    "Failed to fetch Deep Research status."
+  );
+}
+
+export async function followUpDeepResearch(payload: {
+  prompt: string;
+  previousInteractionId: string;
+}): Promise<{ interactionId: string; answer: string }> {
+  const res = await fetch(apiUrl("/api/research/followup"), {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  return parseJsonResponse<{ interactionId: string; answer: string }>(
+    res,
+    "Failed to send research follow-up."
+  );
+}
+
+export function getLiveTranslateWsUrl(): string {
+  if (API_BASE) {
+    const base = API_BASE.replace(/^http/i, "ws");
+    return `${base}/ws/live-translate`;
+  }
+  const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
+  return `${protocol}//${window.location.host}/ws/live-translate`;
+}
+
+export interface LiveVoicePreset {
+  id: string;
+  display_name: string;
+  description: string;
+  gender?: string;
+  language_code?: string;
+  accent?: string;
+}
+
+export async function fetchLiveVoices(params?: {
+  search?: string;
+  gender?: string;
+}): Promise<{ voices: LiveVoicePreset[]; source: "api" | "curated" }> {
+  const query = new URLSearchParams();
+  if (params?.search?.trim()) query.set("search", params.search.trim());
+  if (params?.gender?.trim()) query.set("gender", params.gender.trim());
+  const qs = query.toString();
+  const res = await fetch(apiUrl(`/api/live/voices${qs ? `?${qs}` : ""}`));
+  return parseJsonResponse<{
+    voices: LiveVoicePreset[];
+    source: "api" | "curated";
+  }>(res, "Unable to load voice catalog.");
+}
+
+export function getLiveVoiceWsUrl(): string {
+  if (API_BASE) {
+    const base = API_BASE.replace(/^http/i, "ws");
+    return `${base}/ws/live-voice`;
+  }
+  const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
+  return `${protocol}//${window.location.host}/ws/live-voice`;
 }

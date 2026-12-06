@@ -16,6 +16,7 @@ interface StudioGalleryDrawerProps {
   onClose: () => void;
   onDelete: (id: string) => void;
   onInspectInAnalyze: (asset: GeneratedAsset) => void;
+  onOpenInEditor?: (asset: GeneratedAsset) => void;
 }
 
 export function StudioGalleryDrawer({
@@ -24,6 +25,7 @@ export function StudioGalleryDrawer({
   onClose,
   onDelete,
   onInspectInAnalyze,
+  onOpenInEditor,
 }: StudioGalleryDrawerProps) {
   const [filter, setFilter] = useState<"all" | "image" | "video" | "audio">(
     "all"
@@ -166,13 +168,32 @@ export function StudioGalleryDrawer({
                     </div>
 
                     <div className="flex items-center justify-between pt-2 border-t border-neutral-200/70 dark:border-white/5">
-                      <button
-                        type="button"
-                        onClick={() => onInspectInAnalyze(asset)}
-                        className="text-xs font-medium text-amber-700 dark:text-[#E5A93B] hover:underline cursor-pointer"
-                      >
-                        Send to Analyze
-                      </button>
+                      <div className="flex items-center gap-2.5 text-xs">
+                        {asset.kind === "image" && onOpenInEditor && (
+                          <>
+                            <button
+                              type="button"
+                              onClick={() => onOpenInEditor(asset)}
+                              className="font-medium text-amber-700 dark:text-[#E5A93B] hover:underline cursor-pointer"
+                            >
+                              Edit Photo
+                            </button>
+                            <span
+                              className="text-neutral-300 dark:text-neutral-600"
+                              aria-hidden="true"
+                            >
+                              ·
+                            </span>
+                          </>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => onInspectInAnalyze(asset)}
+                          className="font-medium text-neutral-600 dark:text-neutral-300 hover:text-amber-700 dark:hover:text-[#E5A93B] hover:underline cursor-pointer"
+                        >
+                          Send to Analyze
+                        </button>
+                      </div>
                       <div className="flex items-center gap-2">
                         <button
                           type="button"

@@ -4,14 +4,20 @@ import {
   Download,
   FastForward,
   Film,
+  Info,
   Loader2,
   ScanSearch,
+  Sparkles,
   Upload,
   Wand2,
   X,
 } from "lucide-react";
 import { useEffect, useRef, useState, type ChangeEvent } from "react";
-import { downloadDataUrl, generateOrEditVideo } from "../lib/api";
+import {
+  downloadDataUrl,
+  enhanceVideoPrompt,
+  generateOrEditVideo,
+} from "../lib/api";
 import {
   extractKeyframesFromVideoSource,
   renderVideoBlueprintToWebm,
@@ -32,11 +38,33 @@ interface VideoTake {
   dataUrl: string;
   mimeType: string;
   interactionId?: string;
+  isNativeInteraction?: boolean;
+  model: string;
+  fallbackNotice?: string;
   aspectRatio: "16:9" | "9:16";
   duration: string;
   resolution: string;
   mode: VideoMode;
 }
+
+const CAMERA_MOTIONS = [
+  "Auto",
+  "Slow Dolly In",
+  "Aerial Tracking Glide",
+  "Smooth Orbit Pan",
+  "Handheld Macro",
+  "Static Tripod",
+] as const;
+
+const CINEMA_STYLES = [
+  "Natural",
+  "Photorealistic 35mm",
+  "Architectural Film",
+  "Noir Moody",
+  "Golden Hour Nature",
+  "Macro Product",
+  "Sci-Fi Atmospheric",
+] as const;
 
 const CINEMA_PROMPTS = [
   "Slow aerial tracking shot gliding through golden coastal mist over dark basalt sea cliffs as waves break softly below, 35mm cinema film look.",
@@ -56,6 +84,10 @@ export function VideoStudio({
   const [resolution, setResolution] = useState<"360p" | "720p" | "1080p" | "4k">(
     "720p"
   );
+  const [cameraMotion, setCameraMotion] =
+    useState<(typeof CAMERA_MOTIONS)[number]>("Auto");
+  const [stylePreset, setStylePreset] =
+    useState<(typeof CINEMA_STYLES)[number]>("Photorealistic 35mm");
   const [referenceImages, setReferenceImages] = useState<
     Array<{ file: File; previewUrl: string }>
   >([]);
@@ -67,6 +99,7 @@ export function VideoStudio({
   const [activeTakeId, setActiveTakeId] = useState<string | null>(null);
   const [chainFromActive, setChainFromActive] = useState(false);
   const [isLoading, setIsLoading] = useState(false);
+  const [isEnhancing, setIsEnhancing] = useState(false);
   const [renderStatus, setRenderStatus] = useState<string>("queued");
   const [elapsedSec, setElapsedSec] = useState(0);
   const [error, setError] = useState<string | null>(null);
@@ -100,10 +133,33 @@ export function VideoStudio({
     e.target.value = "";
   };
 
+  const handleEnhancePrompt = async () => {
+    if (!prompt.trim() || isEnhancing || isLoading) return;
+    setIsEnhancing(true);
+    setError(null);
+    try {
+      const { enhancedPrompt } = await enhanceVideoPrompt({
+        prompt: prompt.trim(),
+        aspectRatio,
+        style: stylePreset,
+        cameraMotion,
+      });
+      if (enhancedPrompt) {
+        setPrompt(enhancedPrompt);
+      }
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : "Could not enhance prompt."
+      );
+    } finally {
+      setIsEnhancing(false);
+    }
+  };
+
   const handleGenerate = async () => {
     if (!prompt.trim() || isLoading) return;
     setIsLoading(true);
-    setRenderStatus("Directing storyboard scenes");
+    setRenderStatus("Preparing video direction");
     setElapsedSec(0);
     setError(null);
 
@@ -118,7 +174,12 @@ export function VideoStudio({
           ? referenceImages.map((r) => r.file)
           : [];
 
-      if ((mode === "edit" || mode === "extend") && refsToSend.length === 0) {
+      const shouldExtractFallbackFrames =
+        (mode === "edit" || mode === "extend") &&
+        refsToSend.length === 0 &&
+        !(useChain && activeTake?.isNativeInteraction);
+
+      if (shouldExtractFallbackFrames) {
         const videoSrc = useChain
           ? activeTake?.dataUrl
           : uploadedVideo?.previewUrl;
@@ -128,7 +189,7 @@ export function VideoStudio({
         }
       }
 
-      setRenderStatus("Directing motion & framing");
+      setRenderStatus("Synthesizing motion sequence");
       const result = await generateOrEditVideo({
         prompt:
           mode === "extend" &&
@@ -140,16 +201,21 @@ export function VideoStudio({
         aspectRatio,
         duration: `${effectiveDuration}s`,
         resolution,
+        stylePreset,
+        cameraMotion,
         referenceImages: refsToSend.length > 0 ? refsToSend : undefined,
         videoFile:
           (mode === "edit" || mode === "extend") && !useChain
             ? uploadedVideo?.file
             : undefined,
         previousInteractionId: useChain ? activeTake?.interactionId : undefined,
+        isNativeInteraction: useChain
+          ? Boolean(activeTake?.isNativeInteraction)
+          : false,
       });
 
       let dataUrl = "";
-      let finalMime = result.mimeType || "video/webm";
+      let finalMime = result.mimeType || "video/mp4";
 
       if (result.blueprint) {
         setRenderStatus("Encoding 30fps video");
@@ -174,6 +240,9 @@ export function VideoStudio({
         dataUrl,
         mimeType: finalMime,
         interactionId: result.interactionId,
+        isNativeInteraction: result.isNativeInteraction,
+        model: result.model,
+        fallbackNotice: result.fallbackNotice,
         aspectRatio,
         duration: `${effectiveDuration}s`,
         resolution,
@@ -204,7 +273,7 @@ export function VideoStudio({
 
   return (
     <div className="h-full overflow-y-auto px-4 sm:px-8 py-6">
-      <div className="max-w-6xl mx-auto grid grid-cols-1 lg:grid-cols-[390px_1fr] gap-6 items-start">
+      <div className="max-w-6xl mx-auto grid grid-cols-1 lg:grid-cols-[400px_1fr] gap-6 items-start">
         {/* Director Panel */}
         <section className="rounded-xl border border-neutral-200 dark:border-white/10 bg-white dark:bg-[#13161B] p-5 space-y-5">
           <div>
@@ -212,7 +281,7 @@ export function VideoStudio({
               Video Studio
             </h2>
             <p className="text-xs text-neutral-500 dark:text-neutral-400 mt-0.5">
-              Generate, animate, edit, and extend motion clips
+              Text-to-video, storyboard animation, editing, and extension
             </p>
           </div>
 
@@ -377,14 +446,30 @@ export function VideoStudio({
             </div>
           )}
 
+          {/* Prompt + AI Prompt Enhancer */}
           <div className="space-y-1.5">
-            <label className="block text-xs font-medium text-neutral-700 dark:text-neutral-300">
-              {mode === "extend"
-                ? "Continuation Direction"
-                : mode === "edit"
-                  ? "Video Edit Prompt"
-                  : "Scene & Camera Direction"}
-            </label>
+            <div className="flex items-center justify-between gap-2">
+              <label className="block text-xs font-medium text-neutral-700 dark:text-neutral-300">
+                {mode === "extend"
+                  ? "Continuation Direction"
+                  : mode === "edit"
+                    ? "Video Edit Prompt"
+                    : "Scene & Camera Direction"}
+              </label>
+              <button
+                type="button"
+                onClick={handleEnhancePrompt}
+                disabled={!prompt.trim() || isEnhancing || isLoading}
+                className="inline-flex items-center gap-1 text-[11px] font-medium text-amber-700 dark:text-[#E5A93B] hover:underline disabled:opacity-40 cursor-pointer whitespace-nowrap shrink-0"
+              >
+                {isEnhancing ? (
+                  <Loader2 className="w-3 h-3 animate-spin" />
+                ) : (
+                  <Sparkles className="w-3 h-3" />
+                )}
+                <span>{isEnhancing ? "Enhancing..." : "Enhance Prompt"}</span>
+              </button>
+            </div>
             <textarea
               rows={4}
               value={prompt}
@@ -400,24 +485,31 @@ export function VideoStudio({
             />
           </div>
 
+          {/* Aspect Ratio (16:9 Landscape / 9:16 Portrait) & Resolution */}
           <div className="grid grid-cols-2 gap-3 text-xs">
             <div className="space-y-1.5">
               <label className="block font-medium text-neutral-600 dark:text-neutral-400">
                 Aspect Ratio
               </label>
               <div className="grid grid-cols-2 gap-1.5">
-                {(["16:9", "9:16"] as const).map((ratio) => (
+                {(
+                  [
+                    { value: "16:9", label: "16:9", sub: "Wide" },
+                    { value: "9:16", label: "9:16", sub: "Reel" },
+                  ] as const
+                ).map((ratio) => (
                   <button
-                    key={ratio}
+                    key={ratio.value}
                     type="button"
-                    onClick={() => setAspectRatio(ratio)}
-                    className={`py-2 rounded-lg border font-mono transition-colors cursor-pointer ${
-                      aspectRatio === ratio
+                    onClick={() => setAspectRatio(ratio.value)}
+                    className={`py-1.5 px-2 rounded-lg border transition-colors cursor-pointer flex flex-col items-center leading-tight ${
+                      aspectRatio === ratio.value
                         ? "border-amber-600 dark:border-[#E5A93B] bg-amber-600/10 dark:bg-[#E5A93B]/15 text-amber-800 dark:text-[#E5A93B]"
                         : "border-neutral-200 dark:border-white/10 text-neutral-600 dark:text-neutral-400"
                     }`}
                   >
-                    {ratio}
+                    <span className="font-mono font-medium">{ratio.label}</span>
+                    <span className="text-[10px] opacity-75">{ratio.sub}</span>
                   </button>
                 ))}
               </div>
@@ -434,7 +526,7 @@ export function VideoStudio({
                     e.target.value as "360p" | "720p" | "1080p" | "4k"
                   )
                 }
-                className="w-full rounded-lg border border-neutral-200 dark:border-white/10 bg-neutral-50 dark:bg-[#0E1116] px-2.5 py-2 text-neutral-900 dark:text-white focus:outline-none focus:border-[#E5A93B]"
+                className="w-full rounded-lg border border-neutral-200 dark:border-white/10 bg-neutral-50 dark:bg-[#0E1116] px-2.5 py-2.5 text-neutral-900 dark:text-white focus:outline-none focus:border-[#E5A93B]"
               >
                 <option value="360p">360p Draft</option>
                 <option value="720p">720p Standard</option>
@@ -444,6 +536,52 @@ export function VideoStudio({
             </div>
           </div>
 
+          {/* Camera Motion & Visual Style */}
+          <div className="grid grid-cols-2 gap-3 text-xs">
+            <div className="space-y-1.5">
+              <label className="block font-medium text-neutral-600 dark:text-neutral-400">
+                Camera Motion
+              </label>
+              <select
+                value={cameraMotion}
+                onChange={(e) =>
+                  setCameraMotion(
+                    e.target.value as (typeof CAMERA_MOTIONS)[number]
+                  )
+                }
+                className="w-full rounded-lg border border-neutral-200 dark:border-white/10 bg-neutral-50 dark:bg-[#0E1116] px-2.5 py-2 text-neutral-900 dark:text-white focus:outline-none focus:border-[#E5A93B]"
+              >
+                {CAMERA_MOTIONS.map((motion) => (
+                  <option key={motion} value={motion}>
+                    {motion}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div className="space-y-1.5">
+              <label className="block font-medium text-neutral-600 dark:text-neutral-400">
+                Visual Style
+              </label>
+              <select
+                value={stylePreset}
+                onChange={(e) =>
+                  setStylePreset(
+                    e.target.value as (typeof CINEMA_STYLES)[number]
+                  )
+                }
+                className="w-full rounded-lg border border-neutral-200 dark:border-white/10 bg-neutral-50 dark:bg-[#0E1116] px-2.5 py-2 text-neutral-900 dark:text-white focus:outline-none focus:border-[#E5A93B]"
+              >
+                {CINEMA_STYLES.map((style) => (
+                  <option key={style} value={style}>
+                    {style}
+                  </option>
+                ))}
+              </select>
+            </div>
+          </div>
+
+          {/* Clip Duration */}
           <div className="space-y-1.5 text-xs">
             <div className="flex items-center justify-between text-neutral-600 dark:text-neutral-400">
               <span>Clip Duration</span>
@@ -488,7 +626,7 @@ export function VideoStudio({
             {isLoading ? (
               <>
                 <Loader2 className="w-4 h-4 animate-spin" />
-                <span>Synthesizing Motion...</span>
+                <span>Synthesizing Video...</span>
               </>
             ) : (
               <>
@@ -539,6 +677,12 @@ export function VideoStudio({
                       {activeTake.aspectRatio} · {activeTake.duration} ·{" "}
                       {activeTake.resolution}
                     </span>
+                    <span aria-hidden="true">·</span>
+                    <span className="font-mono text-[11px]">
+                      {activeTake.model === "gemini-omni-1.2-flash"
+                        ? "Omni Flash"
+                        : "Metis Cinema"}
+                    </span>
                   </>
                 )}
               </div>
@@ -573,7 +717,7 @@ export function VideoStudio({
                       onSendToAnalyze(
                         activeTake.dataUrl,
                         activeTake.mimeType,
-                        `metis-take-${activeTake.id.slice(0, 5)}.mp4`
+                        `metis-take-${activeTake.id.slice(0, 5)}.${activeTake.mimeType.includes("mp4") ? "mp4" : "webm"}`
                       )
                     }
                     className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium text-neutral-600 dark:text-neutral-300 hover:bg-neutral-100 dark:hover:bg-white/10 transition-colors cursor-pointer"
@@ -603,10 +747,10 @@ export function VideoStudio({
                 <div className="text-center space-y-3 max-w-sm">
                   <Loader2 className="w-8 h-8 animate-spin text-[#E5A93B] mx-auto" />
                   <p className="text-sm font-medium text-neutral-800 dark:text-neutral-200">
-                    Generating video frames...
+                    Generating {aspectRatio} video...
                   </p>
                   <p className="text-xs text-neutral-500 leading-relaxed">
-                    Metis directs and encodes motion at {resolution} (
+                    Directing and synthesizing motion at {resolution} (
                     {effectiveDuration}s).
                   </p>
                   <p className="text-[11px] font-mono tabular-nums text-neutral-500">
@@ -616,17 +760,29 @@ export function VideoStudio({
                 </div>
               ) : activeTake ? (
                 <div className="w-full space-y-3">
-                  <video
-                    key={activeTake.id}
-                    src={activeTake.dataUrl}
-                    controls
-                    autoPlay
-                    loop
-                    className="w-full max-h-[460px] rounded-lg bg-black"
-                  />
+                  <div className="flex justify-center">
+                    <video
+                      key={activeTake.id}
+                      src={activeTake.dataUrl}
+                      controls
+                      autoPlay
+                      loop
+                      className={`rounded-lg bg-black ${
+                        activeTake.aspectRatio === "9:16"
+                          ? "h-[460px] w-auto max-w-full"
+                          : "w-full max-h-[460px]"
+                      }`}
+                    />
+                  </div>
                   <p className="text-xs text-neutral-500 dark:text-neutral-400">
                     {activeTake.prompt}
                   </p>
+                  {activeTake.fallbackNotice && (
+                    <div className="flex items-start gap-2 rounded-lg border border-neutral-200 dark:border-white/10 bg-white/80 dark:bg-white/[0.03] px-3 py-2 text-[11px] text-neutral-600 dark:text-neutral-400">
+                      <Info className="w-3.5 h-3.5 shrink-0 mt-0.5 text-amber-600 dark:text-[#E5A93B]" />
+                      <span>{activeTake.fallbackNotice}</span>
+                    </div>
+                  )}
                 </div>
               ) : (
                 <div className="max-w-lg w-full space-y-5 text-center">
@@ -639,7 +795,7 @@ export function VideoStudio({
                     />
                     <div className="absolute inset-0 bg-gradient-to-t from-black/80 via-black/30 to-transparent flex flex-col justify-end p-5 text-left">
                       <p className="text-[11px] text-neutral-300">
-                        Multi-Turn Video Direction · Up to 15s Native Motion
+                        16:9 Widescreen & 9:16 Vertical · Up to 15s Motion
                       </p>
                       <p className="font-editorial text-lg text-white mt-0.5">
                         Direct scenes from text, animate storyboard frames, or
@@ -671,7 +827,8 @@ export function VideoStudio({
                     }`}
                   >
                     <p className="text-xs font-mono text-neutral-500 tabular-nums">
-                      Take {takes.length - idx} · {take.duration}
+                      Take {takes.length - idx} · {take.aspectRatio} ·{" "}
+                      {take.duration}
                     </p>
                     <p className="text-xs font-medium text-neutral-800 dark:text-neutral-200 line-clamp-2 mt-1">
                       {take.prompt}
