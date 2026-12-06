@@ -238,6 +238,62 @@
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["ownerId", "title", "format", "sourceType", "serverTrackId", "createdAt", "updatedAt"]
+    },
+    "ResumeWorkspaceRoot": {
+      "title": "ResumeWorkspaceRoot",
+      "description": "Private Resume Studio workspace root isolated per authenticated user.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "displayName": { "type": "string", "maxLength": 120 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "createdAt", "updatedAt"]
+    },
+    "ResumeRecord": {
+      "title": "ResumeRecord",
+      "description": "Private persistent resume version stored as native Firestore Maps and Lists isolated per user.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "title": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "roleCategory": { "type": "string", "enum": ["General", "Software Engineer", "Backend Developer", "Frontend Developer", "Full-Stack Developer", "Data Analyst", "AI/ML Engineer", "Cybersecurity", "Cloud Engineer", "Business Analyst", "Researcher", "Company-Specific"] },
+        "targetRole": { "type": "string", "maxLength": 140 },
+        "targetCompany": { "type": "string", "maxLength": 140 },
+        "personal": { "type": "object" },
+        "summary": { "type": "string", "maxLength": 3000 },
+        "education": { "type": "array" },
+        "experience": { "type": "array" },
+        "projects": { "type": "array" },
+        "skills": { "type": "object" },
+        "certifications": { "type": "array" },
+        "additionalSections": { "type": "array" },
+        "sectionOrder": { "type": "array" },
+        "style": { "type": "object" },
+        "atsScore": { "type": "number" },
+        "versionHistory": { "type": "array" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "title", "roleCategory", "personal", "summary", "education", "experience", "projects", "skills", "certifications", "additionalSections", "sectionOrder", "style", "createdAt", "updatedAt"]
+    },
+    "CoverLetterRecord": {
+      "title": "CoverLetterRecord",
+      "description": "Private persistent cover letter created in Metis Resume Studio.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "title": { "type": "string", "minLength": 1, "maxLength": 180 },
+        "companyName": { "type": "string", "maxLength": 140 },
+        "targetRole": { "type": "string", "maxLength": 140 },
+        "tone": { "type": "string", "enum": ["professional", "formal", "concise", "confident", "entry_level"] },
+        "content": { "type": "string", "minLength": 1, "maxLength": 12000 },
+        "resumeId": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "title", "tone", "content", "createdAt", "updatedAt"]
     }
   },
   "firestore": {
@@ -292,6 +348,18 @@
     "/musicUsers/{userId}/projects/{projectId}": {
       "schema": { "$ref": "#/entities/MusicProjectRecord" },
       "description": "User's private persisted Music Studio tracks, compositions, lyrics, and project metadata."
+    },
+    "/resumeUsers/{userId}": {
+      "schema": { "$ref": "#/entities/ResumeWorkspaceRoot" },
+      "description": "User's private Resume Studio workspace root."
+    },
+    "/resumeUsers/{userId}/resumes/{resumeId}": {
+      "schema": { "$ref": "#/entities/ResumeRecord" },
+      "description": "User's private saved resumes with contact PII, sections, styling, and version history."
+    },
+    "/resumeUsers/{userId}/coverLetters/{letterId}": {
+      "schema": { "$ref": "#/entities/CoverLetterRecord" },
+      "description": "User's private saved cover letters."
     }
   }
 }

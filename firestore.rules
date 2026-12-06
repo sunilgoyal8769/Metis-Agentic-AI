@@ -64,6 +64,10 @@ service cloud.firestore {
       return exists(/databases/$(database)/documents/musicUsers/$(userId));
     }
 
+    function hasResumeRoot(userId) {
+      return exists(/databases/$(database)/documents/resumeUsers/$(userId));
+    }
+
     // --- Medical Validation Blueprints ---
     function isValidMedicalProfile(data, userId) {
       return data.keys().hasAll([
@@ -358,6 +362,78 @@ service cloud.firestore {
         && data.updatedAt is timestamp;
     }
 
+    // --- Resume Studio Validation Blueprints ---
+    function isValidResumeWorkspaceRoot(data, userId) {
+      return data.keys().hasAll(['ownerId', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'displayName', 'createdAt', 'updatedAt'])
+        && isValidId(data.ownerId)
+        && data.ownerId == userId
+        && data.ownerId == request.auth.uid
+        && isOptionalString(data, 'displayName', 120)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidResumeRecord(data, userId) {
+      return data.keys().hasAll([
+          'ownerId', 'title', 'roleCategory', 'personal', 'summary',
+          'education', 'experience', 'projects', 'skills', 'certifications',
+          'additionalSections', 'sectionOrder', 'style', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'title', 'roleCategory', 'targetRole', 'targetCompany',
+          'personal', 'summary', 'education', 'experience', 'projects',
+          'skills', 'certifications', 'additionalSections', 'sectionOrder',
+          'style', 'atsScore', 'versionHistory', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.ownerId)
+        && data.ownerId == userId
+        && data.ownerId == request.auth.uid
+        && isStringOfSize(data.title, 1, 160)
+        && data.roleCategory in [
+          'General', 'Software Engineer', 'Backend Developer', 'Frontend Developer',
+          'Full-Stack Developer', 'Data Analyst', 'AI/ML Engineer', 'Cybersecurity',
+          'Cloud Engineer', 'Business Analyst', 'Researcher', 'Company-Specific'
+        ]
+        && isOptionalString(data, 'targetRole', 140)
+        && isOptionalString(data, 'targetCompany', 140)
+        && data.personal is map && data.personal.size() <= 12
+        && isStringOfSize(data.summary, 0, 3000)
+        && data.education is list && data.education.size() <= 15 && (data.education.size() == 0 || data.education[0] is map)
+        && data.experience is list && data.experience.size() <= 25 && (data.experience.size() == 0 || data.experience[0] is map)
+        && data.projects is list && data.projects.size() <= 25 && (data.projects.size() == 0 || data.projects[0] is map)
+        && data.skills is map && data.skills.size() <= 10
+        && data.certifications is list && data.certifications.size() <= 30 && (data.certifications.size() == 0 || data.certifications[0] is map)
+        && data.additionalSections is list && data.additionalSections.size() <= 15 && (data.additionalSections.size() == 0 || data.additionalSections[0] is map)
+        && isBoundedStringList(data.sectionOrder, 12)
+        && data.style is map && data.style.size() <= 12
+        && isOptionalNumberInRange(data, 'atsScore', 0, 100)
+        && (!('versionHistory' in data) || (data.versionHistory is list && data.versionHistory.size() <= 30 && (data.versionHistory.size() == 0 || data.versionHistory[0] is map)))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidCoverLetterRecord(data, userId) {
+      return data.keys().hasAll([
+          'ownerId', 'title', 'tone', 'content', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'title', 'companyName', 'targetRole', 'tone',
+          'content', 'resumeId', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.ownerId)
+        && data.ownerId == userId
+        && data.ownerId == request.auth.uid
+        && isStringOfSize(data.title, 1, 180)
+        && isOptionalString(data, 'companyName', 140)
+        && isOptionalString(data, 'targetRole', 140)
+        && data.tone in ['professional', 'formal', 'concise', 'confident', 'entry_level']
+        && isStringOfSize(data.content, 1, 12000)
+        && isOptionalString(data, 'resumeId', 128)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
     // --- Collection Rules: Medical Assistance (Strict Owner-Only PHI Isolation) ---
     match /medicalUsers/{userId} {
       allow get: if isVerifiedOwner(userId) && isValidId(userId);
@@ -614,6 +690,70 @@ service cloud.firestore {
             'folderId', 'serverTrackId', 'lyrics', 'notes', 'versionNotes', 'updatedAt'
           ]);
         allow delete: if isVerifiedOwner(userId) && isValidId(projectId);
+      }
+    }
+
+    // --- Collection Rules: Metis Resume Studio (Strict Owner-Only PII Isolation) ---
+    match /resumeUsers/{userId} {
+      allow get: if isVerifiedOwner(userId) && isValidId(userId);
+      allow list: if false;
+      allow create: if isVerifiedOwner(userId)
+        && isValidId(userId)
+        && isValidResumeWorkspaceRoot(incoming(), userId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerifiedOwner(userId)
+        && isValidId(userId)
+        && isValidResumeWorkspaceRoot(incoming(), userId)
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'updatedAt']);
+      allow delete: if isVerifiedOwner(userId) && isValidId(userId);
+
+      match /resumes/{resumeId} {
+        allow get: if isVerifiedOwner(userId) && isValidId(resumeId);
+        allow list: if isVerifiedOwner(userId) && resource.data.ownerId == request.auth.uid;
+        allow create: if isVerifiedOwner(userId)
+          && isValidId(resumeId)
+          && isValidResumeRecord(incoming(), userId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && hasResumeRoot(userId);
+        allow update: if isVerifiedOwner(userId)
+          && isValidId(resumeId)
+          && isValidResumeRecord(incoming(), userId)
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'title', 'roleCategory', 'targetRole', 'targetCompany',
+            'personal', 'summary', 'education', 'experience', 'projects',
+            'skills', 'certifications', 'additionalSections', 'sectionOrder',
+            'style', 'atsScore', 'versionHistory', 'updatedAt'
+          ]);
+        allow delete: if isVerifiedOwner(userId) && isValidId(resumeId);
+      }
+
+      match /coverLetters/{letterId} {
+        allow get: if isVerifiedOwner(userId) && isValidId(letterId);
+        allow list: if isVerifiedOwner(userId) && resource.data.ownerId == request.auth.uid;
+        allow create: if isVerifiedOwner(userId)
+          && isValidId(letterId)
+          && isValidCoverLetterRecord(incoming(), userId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && hasResumeRoot(userId);
+        allow update: if isVerifiedOwner(userId)
+          && isValidId(letterId)
+          && isValidCoverLetterRecord(incoming(), userId)
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'title', 'companyName', 'targetRole', 'tone', 'content', 'resumeId', 'updatedAt'
+          ]);
+        allow delete: if isVerifiedOwner(userId) && isValidId(letterId);
       }
     }
   }

@@ -10,6 +10,13 @@
 		"webContentsDebuggingEnabled": false
 	},
 	"server": {
-		"androidScheme": "https"
+		"androidScheme": "https",
+		"allowNavigation": [
+			"*.run.app",
+			"*.vercel.app",
+			"*.firebaseapp.com",
+			"*.googleapis.com",
+			"accounts.google.com"
+		]
 	}
 }

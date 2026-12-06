@@ -4,9 +4,9 @@ on:
   workflow_dispatch:
     inputs:
       api_base_url:
-        description: "Deployed Metis backend URL (e.g. https://your-app.vercel.app)"
+        description: "Deployed Metis backend URL (e.g. https://your-app.vercel.app or Cloud Run URL)"
         required: false
-        default: ""
+        default: "https://ais-pre-t4ganiz6ak5wuqtass6arh-88037666480.asia-east1.run.app"
   push:
     branches: [main, master]
 
@@ -34,7 +34,7 @@ jobs:
 
       - name: Build web bundle and sync Android project
         env:
-          VITE_API_BASE_URL: ${{ inputs.api_base_url || vars.VITE_API_BASE_URL || '' }}
+          VITE_API_BASE_URL: ${{ inputs.api_base_url || vars.VITE_API_BASE_URL || 'https://ais-pre-t4ganiz6ak5wuqtass6arh-88037666480.asia-east1.run.app' }}
           CAPACITOR_SERVER_URL: ${{ vars.CAPACITOR_SERVER_URL || '' }}
         run: |
           npm run build

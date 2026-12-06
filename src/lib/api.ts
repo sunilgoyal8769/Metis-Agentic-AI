@@ -10,33 +10,106 @@ import type {
   ThinkingDepth,
 } from "../types/metis";
 import type { AiImageEditRecipe, VideoBlueprint } from "./mediaRenderer";
+import { isAndroidNativeApp, saveOrDownloadDataUrl } from "./nativeBridge";
 
 export interface ApiErrorInfo {
   message: string;
   needsPaidKey?: boolean;
 }
 
-const RAW_API_BASE = (import.meta.env.VITE_API_BASE_URL || "").replace(
+const NATIVE_API_BASE_STORAGE_KEY = "metis_android_api_base_url_v1";
+const DEFAULT_NATIVE_API_BASE =
+  "https://ais-pre-t4ganiz6ak5wuqtass6arh-88037666480.asia-east1.run.app";
+
+const RAW_BUILD_API_BASE = (import.meta.env.VITE_API_BASE_URL || "").replace(
   /\/+$/,
   ""
 );
 
-function isNativeMobileRuntime(): boolean {
-  if (typeof window === "undefined") return false;
-  const proto = window.location.protocol;
-  if (proto === "capacitor:" || proto === "file:") return true;
-  const cap = (
-    window as unknown as {
-      Capacitor?: { isNativePlatform?: () => boolean };
-    }
-  ).Capacitor;
-  return Boolean(cap?.isNativePlatform?.());
+export function isNativeMobileRuntime(): boolean {
+  return isAndroidNativeApp();
 }
 
-const API_BASE = isNativeMobileRuntime() ? RAW_API_BASE : "";
+export function getDefaultNativeApiBaseUrl(): string {
+  return RAW_BUILD_API_BASE || DEFAULT_NATIVE_API_BASE;
+}
+
+export function getApiBaseUrl(): string {
+  if (!isNativeMobileRuntime()) return "";
+  try {
+    const saved = (localStorage.getItem(NATIVE_API_BASE_STORAGE_KEY) || "")
+      .trim()
+      .replace(/\/+$/, "");
+    if (saved && /^https?:\/\//i.test(saved)) {
+      return saved;
+    }
+  } catch {
+    // Ignore storage read errors
+  }
+  return getDefaultNativeApiBaseUrl();
+}
+
+export function setNativeApiBaseUrl(rawUrl: string): string {
+  const cleaned = rawUrl.trim().replace(/\/+$/, "");
+  try {
+    if (!cleaned) {
+      localStorage.removeItem(NATIVE_API_BASE_STORAGE_KEY);
+      return getDefaultNativeApiBaseUrl();
+    }
+    if (!/^https?:\/\//i.test(cleaned)) {
+      throw new Error("Server URL must start with https:// or http://");
+    }
+    localStorage.setItem(NATIVE_API_BASE_STORAGE_KEY, cleaned);
+    return cleaned;
+  } catch (err) {
+    if (err instanceof Error && err.message.includes("Server URL")) throw err;
+    return cleaned || getDefaultNativeApiBaseUrl();
+  }
+}
+
+export async function testApiHealth(
+  overrideBaseUrl?: string
+): Promise<{ ok: boolean; configured: boolean; runtime?: string; error?: string }> {
+  const base =
+    typeof overrideBaseUrl === "string"
+      ? overrideBaseUrl.trim().replace(/\/+$/, "")
+      : getApiBaseUrl();
+  const target = base ? `${base}/api/health` : "/api/health";
+  try {
+    const res = await fetch(target, { method: "GET" });
+    const data = (await res.json()) as {
+      ok?: boolean;
+      configured?: boolean;
+      runtime?: string;
+      error?: string;
+    };
+    if (!res.ok || !data.ok) {
+      return {
+        ok: false,
+        configured: false,
+        error: data.error || `Server responded with HTTP ${res.status}`,
+      };
+    }
+    return {
+      ok: true,
+      configured: Boolean(data.configured),
+      runtime: data.runtime,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      configured: false,
+      error:
+        err instanceof Error
+          ? err.message
+          : "Unable to reach the Metis backend server.",
+    };
+  }
+}
 
 export function apiUrl(path: string): string {
-  return API_BASE ? `${API_BASE}${path}` : path;
+  const base = getApiBaseUrl();
+  return base ? `${base}${path}` : path;
 }
 
 export function getClientTimeZone(): string {
@@ -123,12 +196,7 @@ export function formatTimeAgo(timestamp: number): string {
 }
 
 export function downloadDataUrl(dataUrl: string, filename: string): void {
-  const link = document.createElement("a");
-  link.href = dataUrl;
-  link.download = filename;
-  document.body.appendChild(link);
-  link.click();
-  document.body.removeChild(link);
+  void saveOrDownloadDataUrl(dataUrl, filename);
 }
 
 export async function streamMetisChat(
@@ -815,8 +883,9 @@ export async function followUpDeepResearch(payload: {
 }
 
 export function getLiveTranslateWsUrl(): string {
-  if (API_BASE) {
-    const base = API_BASE.replace(/^http/i, "ws");
+  const apiBase = getApiBaseUrl();
+  if (apiBase) {
+    const base = apiBase.replace(/^http/i, "ws");
     return `${base}/ws/live-translate`;
   }
   const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
@@ -848,8 +917,9 @@ export async function fetchLiveVoices(params?: {
 }
 
 export function getLiveVoiceWsUrl(): string {
-  if (API_BASE) {
-    const base = API_BASE.replace(/^http/i, "ws");
+  const apiBase = getApiBaseUrl();
+  if (apiBase) {
+    const base = apiBase.replace(/^http/i, "ws");
     return `${base}/ws/live-voice`;
   }
   const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";

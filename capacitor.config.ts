@@ -18,9 +18,23 @@ const config: CapacitorConfig = {
         url: serverUrl,
         cleartext: false,
         androidScheme: "https",
+        allowNavigation: [
+          "*.run.app",
+          "*.vercel.app",
+          "*.firebaseapp.com",
+          "*.googleapis.com",
+          "accounts.google.com",
+        ],
       }
     : {
         androidScheme: "https",
+        allowNavigation: [
+          "*.run.app",
+          "*.vercel.app",
+          "*.firebaseapp.com",
+          "*.googleapis.com",
+          "accounts.google.com",
+        ],
       },
 };
 

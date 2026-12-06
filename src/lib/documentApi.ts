@@ -7,6 +7,7 @@ import type {
 } from "../types/documents";
 import type { ChatMessage } from "../types/metis";
 import { apiUrl } from "./api";
+import { saveOrDownloadBlob } from "./nativeBridge";
 
 const docInlineCache = new Map<string, string>();
 
@@ -528,17 +529,7 @@ export async function downloadDocumentVerified(
       ext && !doc.name.toLowerCase().endsWith(`.${ext}`) ? `${doc.name}.${ext}` : doc.name;
 
     const blob = new Blob([arrayBuffer], { type: exactMime });
-    const objectUrl = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = objectUrl;
-    a.download = downloadName;
-    a.rel = "noopener";
-    document.body.appendChild(a);
-    a.click();
-    document.body.removeChild(a);
-    window.setTimeout(() => {
-      URL.revokeObjectURL(objectUrl);
-    }, 15_000);
+    await saveOrDownloadBlob(blob, downloadName, exactMime);
 
     return { ok: true };
   } catch (err) {

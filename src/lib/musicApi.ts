@@ -7,6 +7,7 @@ import type {
   SupportedAudioFormat,
 } from "../types/music";
 import { apiUrl } from "./api";
+import { saveOrDownloadBlob, saveOrDownloadDataUrl } from "./nativeBridge";
 
 const trackInlineCache = new Map<
   string,
@@ -532,16 +533,11 @@ export async function triggerTrackDownload(
     const fallbackDataUrl =
       format === "mid" ? cached?.midiDataUrl : cached?.audioDataUrl;
     if (fallbackDataUrl && format !== "mp4") {
-      const a = document.createElement("a");
-      a.href = fallbackDataUrl;
       const ext =
         format === "mid"
           ? "mid"
           : cached?.format || (fallbackDataUrl.includes("audio/wav") ? "wav" : format);
-      a.download = `${safeBase}.${ext}`;
-      document.body.appendChild(a);
-      a.click();
-      document.body.removeChild(a);
+      await saveOrDownloadDataUrl(fallbackDataUrl, `${safeBase}.${ext}`);
       return;
     }
 
@@ -556,17 +552,10 @@ export async function triggerTrackDownload(
     throw new Error(msg);
   }
   const blob = await res.blob();
-  const objUrl = URL.createObjectURL(blob);
   const ct = (res.headers.get("content-type") || "").toLowerCase();
   const outExt =
     ct.includes("audio/wav") && format !== "mid" && format !== "mp4"
       ? "wav"
       : format;
-  const a = document.createElement("a");
-  a.href = objUrl;
-  a.download = `${safeBase}.${outExt}`;
-  document.body.appendChild(a);
-  a.click();
-  document.body.removeChild(a);
-  window.setTimeout(() => URL.revokeObjectURL(objUrl), 4000);
+  await saveOrDownloadBlob(blob, `${safeBase}.${outExt}`, blob.type || ct || "application/octet-stream");
 }

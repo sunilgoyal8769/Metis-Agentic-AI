@@ -21,6 +21,7 @@ import {
 } from "./api/index.ts";
 import { buildDocumentRouter } from "./server/documentRouter.ts";
 import { buildMusicRouter } from "./server/musicRouter.ts";
+import { buildResumeRouter } from "./server/resumeRouter.ts";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -758,8 +759,43 @@ async function startServer(): Promise<void> {
   app.use(express.json({ limit: "60mb" }));
   app.use(express.urlencoded({ extended: true, limit: "60mb" }));
 
+  // Global CORS for Capacitor Android/iOS WebView (https://localhost, capacitor://localhost) and deployed web origins
+  app.use((req, res, next) => {
+    const origin = req.headers.origin;
+    if (
+      origin &&
+      (/^https?:\/\/localhost(:\d+)?$/i.test(origin) ||
+        /^capacitor:\/\/localhost$/i.test(origin) ||
+        /^https?:\/\/127\.0\.0\.1(:\d+)?$/i.test(origin) ||
+        /^https:\/\/[a-z0-9-]+\.run\.app$/i.test(origin) ||
+        /^https:\/\/[a-z0-9-]+\.vercel\.app$/i.test(origin) ||
+        (process.env.ALLOWED_ORIGIN && origin === process.env.ALLOWED_ORIGIN))
+    ) {
+      res.setHeader("Access-Control-Allow-Origin", origin);
+      res.setHeader("Vary", "Origin");
+      res.setHeader(
+        "Access-Control-Allow-Methods",
+        "GET,POST,PUT,PATCH,DELETE,HEAD,OPTIONS"
+      );
+      res.setHeader(
+        "Access-Control-Allow-Headers",
+        "Content-Type, Authorization, X-Requested-With"
+      );
+      res.setHeader(
+        "Access-Control-Expose-Headers",
+        "Content-Disposition, Content-Length, Content-Type, X-Metis-Validated, X-Metis-Sha256"
+      );
+    }
+    if (req.method === "OPTIONS") {
+      res.status(204).end();
+      return;
+    }
+    next();
+  });
+
   app.use("/api/documents", buildDocumentRouter());
   app.use("/api/music", buildMusicRouter());
+  app.use("/api/resume", buildResumeRouter());
   app.use("/api", buildApiRouter());
 
   // Serve the compiled Android APK with the proper package-archive MIME type

@@ -49,3 +49,22 @@
     transition-duration: 0.01ms !important;
   }
 }
+
+@media print {
+  body * {
+    visibility: hidden;
+  }
+  #metis-resume-print-sheet,
+  #metis-resume-print-sheet * {
+    visibility: visible;
+  }
+  #metis-resume-print-sheet {
+    position: fixed;
+    left: 0;
+    top: 0;
+    width: 100%;
+    margin: 0 !important;
+    box-shadow: none !important;
+    border: none !important;
+  }
+}

@@ -33,6 +33,7 @@ import {
   downloadConsultationPrepPdf,
   exportPersonalHealthRecordsJson,
 } from "../../lib/medicalPdf";
+import { saveOrDownloadBlob } from "../../lib/nativeBridge";
 import type {
   ConsultationPrepResult,
   HealthRecord,
@@ -169,14 +170,11 @@ export function HealthRecordsView({
       .filter(Boolean)
       .join("\n");
     const blob = new Blob([content], { type: "text/plain;charset=utf-8" });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = `health-record-${rec.recordDate}-${rec.id.slice(0, 6)}.txt`;
-    document.body.appendChild(a);
-    a.click();
-    document.body.removeChild(a);
-    URL.revokeObjectURL(url);
+    void saveOrDownloadBlob(
+      blob,
+      `health-record-${rec.recordDate}-${rec.id.slice(0, 6)}.txt`,
+      "text/plain"
+    );
   };
 
   return (

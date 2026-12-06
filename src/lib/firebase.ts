@@ -1,11 +1,14 @@
 import { initializeApp } from "firebase/app";
 import {
   getAuth,
+  getRedirectResult,
   GoogleAuthProvider,
   signInWithPopup,
+  signInWithRedirect,
   signOut,
   type User,
 } from "firebase/auth";
+import { isAndroidNativeApp } from "./nativeBridge";
 import {
   doc,
   getDocFromServer,
@@ -71,9 +74,30 @@ export function handleFirestoreError(
   throw new Error(JSON.stringify(errInfo));
 }
 
+// Complete any pending redirect sign-in on boot without surfacing spurious errors
+if (typeof window !== "undefined") {
+  void getRedirectResult(auth).catch(() => {});
+}
+
 export async function signInWithGoogle(): Promise<User> {
-  const result = await signInWithPopup(auth, googleProvider);
-  return result.user;
+  try {
+    const result = await signInWithPopup(auth, googleProvider);
+    return result.user;
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (
+      isAndroidNativeApp() &&
+      (msg.includes("popup-blocked") ||
+        msg.includes("operation-not-supported") ||
+        msg.includes("web-storage-unsupported"))
+    ) {
+      await signInWithRedirect(auth, googleProvider);
+      throw new Error(
+        "Redirecting for Google sign-in. If your device blocks WebView OAuth, your data remains saved safely in the on-device Private Vault."
+      );
+    }
+    throw err;
+  }
 }
 
 export async function signOutMedicalAccount(): Promise<void> {

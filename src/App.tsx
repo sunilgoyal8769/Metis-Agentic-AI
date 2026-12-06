@@ -35,6 +35,11 @@ import { LiveVoiceStudio } from "./components/LiveVoiceStudio";
 import { DocumentSparkleIcon } from "./components/documents/DocumentIcon";
 import { MedicalCrossPulseIcon } from "./components/medical/MedicalIcon";
 import { MusicWaveIcon } from "./components/music/MusicIconAndPlayer";
+import { ResumeSparkleIcon } from "./components/resume/ResumeIcon";
+
+const ResumeStudioModule = lazy(
+  () => import("./components/resume/ResumeStudioModule")
+);
 
 const MusicStudioModule = lazy(
   () => import("./components/music/MusicStudioModule")
@@ -51,6 +56,7 @@ const MedicalAssistanceModule = lazy(() =>
     default: m.MedicalAssistanceModule,
   }))
 );
+import { AndroidServerConfigButton } from "./components/AndroidServerConfigButton";
 import { MetisMark } from "./components/MetisMark";
 import {
   OfflineIndicator,
@@ -120,6 +126,11 @@ const STUDIO_NAV: Array<{
   icon: ComponentType<{ className?: string }>;
 }> = [
   { id: "dialogue", label: "Dialogue", icon: MessageSquare },
+  {
+    id: "resume",
+    label: "Resume Studio",
+    icon: ResumeSparkleIcon,
+  },
   {
     id: "music",
     label: "Music Studio",
@@ -221,6 +232,24 @@ export default function App() {
       // Ignore storage quota issues
     }
   }, [memories]);
+
+  useEffect(() => {
+    const onAndroidBack = () => {
+      if (mobileNavOpen) {
+        setMobileNavOpen(false);
+        return;
+      }
+      if (galleryOpen) {
+        setGalleryOpen(false);
+        return;
+      }
+      if (activeTab !== "dialogue") {
+        setActiveTab("dialogue");
+      }
+    };
+    window.addEventListener("metis-android-back", onAndroidBack);
+    return () => window.removeEventListener("metis-android-back", onAndroidBack);
+  }, [mobileNavOpen, galleryOpen, activeTab]);
 
   const activeSession =
     sessions.find((s) => s.id === activeSessionId) || sessions[0];
@@ -400,6 +429,7 @@ export default function App() {
             const Icon = item.icon;
             const isActive = activeTab === item.id;
             const isBlueModule =
+              item.id === "resume" ||
               item.id === "medical" ||
               item.id === "documents" ||
               item.id === "music";
@@ -549,6 +579,7 @@ export default function App() {
           </div>
 
           <div className="flex items-center gap-2 shrink-0">
+            <AndroidServerConfigButton />
             <PWAInstallButton />
             <button
               type="button"
@@ -592,6 +623,20 @@ export default function App() {
               onJumpToStudio={handleJumpToStudio}
               onSaveAsset={handleSaveAsset}
             />
+          )}
+          {activeTab === "resume" && (
+            <Suspense
+              fallback={
+                <div className="h-full w-full flex flex-col items-center justify-center gap-3 bg-[#F7FAFF] dark:bg-[#070B14] text-slate-600 dark:text-slate-300">
+                  <ResumeSparkleIcon className="w-8 h-8 text-[#1D4ED8] dark:text-cyan-400 animate-pulse" />
+                  <p className="text-sm font-medium">
+                    Loading Metis Resume Studio…
+                  </p>
+                </div>
+              }
+            >
+              <ResumeStudioModule />
+            </Suspense>
           )}
           {activeTab === "music" && (
             <Suspense

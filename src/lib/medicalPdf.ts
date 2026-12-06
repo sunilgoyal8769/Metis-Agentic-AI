@@ -1,4 +1,5 @@
 import { jsPDF } from "jspdf";
+import { saveOrDownloadBlob } from "./nativeBridge";
 import type {
   ConsultationPrepResult,
   GeneratedMedicalReport,
@@ -173,7 +174,8 @@ export function downloadMedicalReportPdf(report: GeneratedMedicalReport): void {
     .replace(/[^a-z0-9]+/g, "-")
     .replace(/^-|-$/g, "")
     .slice(0, 48);
-  pdf.save(`metis-health-${safeName || "report"}.pdf`);
+  const fileName = `metis-health-${safeName || "report"}.pdf`;
+  void saveOrDownloadBlob(pdf.output("blob"), fileName, "application/pdf");
 }
 
 export function downloadConsultationPrepPdf(
@@ -218,7 +220,11 @@ export function downloadConsultationPrepPdf(
   addSection(pdf, y, "Mandatory Medical Disclaimer", MANDATORY_REPORT_DISCLAIMER);
 
   addFooters(pdf);
-  pdf.save(`metis-consultation-prep-${today}.pdf`);
+  void saveOrDownloadBlob(
+    pdf.output("blob"),
+    `metis-consultation-prep-${today}.pdf`,
+    "application/pdf"
+  );
 }
 
 export function exportPersonalHealthRecordsJson(payload: {
@@ -229,12 +235,9 @@ export function exportPersonalHealthRecordsJson(payload: {
   const blob = new Blob([JSON.stringify(payload, null, 2)], {
     type: "application/json",
   });
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement("a");
-  a.href = url;
-  a.download = `metis-health-records-${new Date().toISOString().slice(0, 10)}.json`;
-  document.body.appendChild(a);
-  a.click();
-  document.body.removeChild(a);
-  URL.revokeObjectURL(url);
+  void saveOrDownloadBlob(
+    blob,
+    `metis-health-records-${new Date().toISOString().slice(0, 10)}.json`,
+    "application/json"
+  );
 }

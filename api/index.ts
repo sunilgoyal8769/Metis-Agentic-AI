@@ -12,6 +12,7 @@ import {
 } from "@google/genai";
 import { buildDocumentRouter } from "../server/documentRouter.ts";
 import { buildMusicRouter } from "../server/musicRouter.ts";
+import { buildResumeRouter } from "../server/resumeRouter.ts";
 
 // ---------------------------------------------------------------------------
 // Media Synthesis & SVG Sanitization Helpers (inlined so api/index.ts has
@@ -5746,14 +5747,51 @@ const apiApp = express();
 apiApp.use(express.json({ limit: "60mb" }));
 apiApp.use(express.urlencoded({ extended: true, limit: "60mb" }));
 
+// Top-level CORS for Capacitor Android/iOS APK (https://localhost, capacitor://localhost) across ALL routes
+apiApp.use((req, res, next) => {
+  const origin = req.headers.origin;
+  if (
+    origin &&
+    (/^https?:\/\/localhost(:\d+)?$/i.test(origin) ||
+      /^capacitor:\/\/localhost$/i.test(origin) ||
+      /^https?:\/\/127\.0\.0\.1(:\d+)?$/i.test(origin) ||
+      /^https:\/\/[a-z0-9-]+\.run\.app$/i.test(origin) ||
+      /^https:\/\/[a-z0-9-]+\.vercel\.app$/i.test(origin) ||
+      (process.env.ALLOWED_ORIGIN && origin === process.env.ALLOWED_ORIGIN))
+  ) {
+    res.setHeader("Access-Control-Allow-Origin", origin);
+    res.setHeader("Vary", "Origin");
+    res.setHeader(
+      "Access-Control-Allow-Methods",
+      "GET,POST,PUT,PATCH,DELETE,HEAD,OPTIONS"
+    );
+    res.setHeader(
+      "Access-Control-Allow-Headers",
+      "Content-Type, Authorization, X-Requested-With"
+    );
+    res.setHeader(
+      "Access-Control-Expose-Headers",
+      "Content-Disposition, Content-Length, Content-Type, X-Metis-Validated, X-Metis-Sha256"
+    );
+  }
+  if (req.method === "OPTIONS") {
+    res.status(204).end();
+    return;
+  }
+  next();
+});
+
 const documentRouter = buildDocumentRouter();
 const musicRouter = buildMusicRouter();
+const resumeRouter = buildResumeRouter();
 const sharedRouter = buildApiRouter();
 
 apiApp.use("/api/documents", documentRouter);
 apiApp.use("/documents", documentRouter);
 apiApp.use("/api/music", musicRouter);
 apiApp.use("/music", musicRouter);
+apiApp.use("/api/resume", resumeRouter);
+apiApp.use("/resume", resumeRouter);
 apiApp.use("/api", sharedRouter);
 apiApp.use("/", sharedRouter);
 

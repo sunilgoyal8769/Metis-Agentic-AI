@@ -1,5 +1,6 @@
 export type StudioTab =
   | "dialogue"
+  | "resume"
   | "music"
   | "documents"
   | "medical"
