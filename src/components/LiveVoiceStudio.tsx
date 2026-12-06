@@ -847,161 +847,160 @@ export function LiveVoiceStudio({
       const wsUrl = getLiveVoiceWsUrl();
       if (/\.vercel\.app\b/i.test(wsUrl)) {
         activateServerlessFallback();
-        return;
-      }
+      } else {
+        const ws = new WebSocket(wsUrl);
+        wsRef.current = ws;
 
-      const ws = new WebSocket(wsUrl);
-      wsRef.current = ws;
-
-      connectTimeoutRef.current = window.setTimeout(() => {
-        if (!isReadyRef.current && wsRef.current === ws) {
-          activateServerlessFallback();
-        }
-      }, 4500);
-
-      ws.onopen = () => {
-        if (connectTimeoutRef.current !== null) {
-          window.clearTimeout(connectTimeoutRef.current);
-          connectTimeoutRef.current = window.setTimeout(() => {
-            if (!isReadyRef.current && wsRef.current === ws) {
-              activateServerlessFallback();
-            }
-          }, 8000);
-        }
-        ws.send(
-          JSON.stringify({
-            type: "start",
-            voiceName: selectedVoice,
-            thinkingLevel,
-            enableTools,
-            proactiveVision,
-            clientTimeZone: getClientTimeZone(),
-            systemInstruction: buildSystemInstruction(
-              personaId,
-              customInstruction
-            ),
-          })
-        );
-      };
-
-      ws.onmessage = (event) => {
-        try {
-          const msg = JSON.parse(String(event.data));
-          if (msg.type === "ready") {
-            if (connectTimeoutRef.current !== null) {
-              window.clearTimeout(connectTimeoutRef.current);
-              connectTimeoutRef.current = null;
-            }
-            transportModeRef.current = "ws";
-            isReadyRef.current = true;
-            setStatus("live");
-          } else if (msg.type === "audio" && typeof msg.audio === "string") {
-            enqueuePcm24kAudio(msg.audio);
-          } else if (
-            msg.type === "inputTranscript" &&
-            typeof msg.text === "string"
-          ) {
-            if (liveModelTextRef.current.trim()) {
-              flushDrafts("model");
-            }
-            liveUserTextRef.current += msg.text;
-            setLiveUserText(liveUserTextRef.current);
-          } else if (
-            msg.type === "outputTranscript" &&
-            typeof msg.text === "string"
-          ) {
-            if (liveUserTextRef.current.trim()) {
-              flushDrafts("user");
-            }
-            liveModelTextRef.current += msg.text;
-            setLiveModelText(liveModelTextRef.current);
-          } else if (msg.type === "interrupted") {
-            stopPlaybackQueue();
-            flushDrafts("model");
-          } else if (msg.type === "turnComplete") {
-            flushDrafts("both");
-          } else if (msg.type === "interactionStatus") {
-            if (msg.status === "IN_PROGRESS" || msg.status === "IDLE") {
-              setInteractionState(msg.status);
-            }
-          } else if (msg.type === "contextUpdated") {
-            setContextNotice("Persona updated live");
-            window.setTimeout(() => setContextNotice(null), 2600);
-          } else if (msg.type === "toolEvent") {
-            const stamp = nowTimeLabel();
-            if (msg.tool === "save_memory" && msg.content) {
-              const cat = (msg.category || "fact") as MemoryCategory;
-              onAddMemoryRef.current(cat, String(msg.content), "agent-tool");
-              setTimeline((prev) => [
-                ...prev,
-                {
-                  id: crypto.randomUUID(),
-                  kind: "memory",
-                  category: cat,
-                  content: String(msg.content),
-                  timestamp: stamp,
-                },
-              ]);
-            } else if (msg.tool === "handoff_to_studio") {
-              const studio = (
-                ["image", "video", "audio"].includes(msg.studio)
-                  ? msg.studio
-                  : "image"
-              ) as "image" | "video" | "audio";
-              setTimeline((prev) => [
-                ...prev,
-                {
-                  id: crypto.randomUUID(),
-                  kind: "handoff",
-                  studio,
-                  title: String(msg.title || "Creative Concept"),
-                  prompt: String(msg.prompt || ""),
-                  timestamp: stamp,
-                },
-              ]);
-            } else if (msg.tool === "get_current_datetime" && msg.result) {
-              setTimeline((prev) => [
-                ...prev,
-                {
-                  id: crypto.randomUUID(),
-                  kind: "datetime",
-                  result: String(msg.result),
-                  timestamp: stamp,
-                },
-              ]);
-            }
-          } else if (msg.type === "error") {
-            if (!isReadyRef.current) {
-              activateServerlessFallback();
-            } else {
-              setError(msg.message || "Live voice session error.");
-              setStatus("error");
-              cleanupSession(true);
-            }
-          } else if (msg.type === "closed") {
-            if (isReadyRef.current) {
-              cleanupSession(false);
-            }
+        connectTimeoutRef.current = window.setTimeout(() => {
+          if (!isReadyRef.current && wsRef.current === ws) {
+            activateServerlessFallback();
           }
-        } catch {
-          // Ignore malformed WS payloads
-        }
-      };
+        }, 4500);
 
-      ws.onerror = () => {
-        if (!isReadyRef.current) {
-          activateServerlessFallback();
-        }
-      };
+        ws.onopen = () => {
+          if (connectTimeoutRef.current !== null) {
+            window.clearTimeout(connectTimeoutRef.current);
+            connectTimeoutRef.current = window.setTimeout(() => {
+              if (!isReadyRef.current && wsRef.current === ws) {
+                activateServerlessFallback();
+              }
+            }, 8000);
+          }
+          ws.send(
+            JSON.stringify({
+              type: "start",
+              voiceName: selectedVoice,
+              thinkingLevel,
+              enableTools,
+              proactiveVision,
+              clientTimeZone: getClientTimeZone(),
+              systemInstruction: buildSystemInstruction(
+                personaId,
+                customInstruction
+              ),
+            })
+          );
+        };
 
-      ws.onclose = () => {
-        if (wsRef.current !== ws) return;
-        if (isReadyRef.current) {
-          cleanupSession(false);
-        } else if (statusRef.current === "connecting") {
-          activateServerlessFallback();
-        }
-      };
+        ws.onmessage = (event) => {
+          try {
+            const msg = JSON.parse(String(event.data));
+            if (msg.type === "ready") {
+              if (connectTimeoutRef.current !== null) {
+                window.clearTimeout(connectTimeoutRef.current);
+                connectTimeoutRef.current = null;
+              }
+              transportModeRef.current = "ws";
+              isReadyRef.current = true;
+              setStatus("live");
+            } else if (msg.type === "audio" && typeof msg.audio === "string") {
+              enqueuePcm24kAudio(msg.audio);
+            } else if (
+              msg.type === "inputTranscript" &&
+              typeof msg.text === "string"
+            ) {
+              if (liveModelTextRef.current.trim()) {
+                flushDrafts("model");
+              }
+              liveUserTextRef.current += msg.text;
+              setLiveUserText(liveUserTextRef.current);
+            } else if (
+              msg.type === "outputTranscript" &&
+              typeof msg.text === "string"
+            ) {
+              if (liveUserTextRef.current.trim()) {
+                flushDrafts("user");
+              }
+              liveModelTextRef.current += msg.text;
+              setLiveModelText(liveModelTextRef.current);
+            } else if (msg.type === "interrupted") {
+              stopPlaybackQueue();
+              flushDrafts("model");
+            } else if (msg.type === "turnComplete") {
+              flushDrafts("both");
+            } else if (msg.type === "interactionStatus") {
+              if (msg.status === "IN_PROGRESS" || msg.status === "IDLE") {
+                setInteractionState(msg.status);
+              }
+            } else if (msg.type === "contextUpdated") {
+              setContextNotice("Persona updated live");
+              window.setTimeout(() => setContextNotice(null), 2600);
+            } else if (msg.type === "toolEvent") {
+              const stamp = nowTimeLabel();
+              if (msg.tool === "save_memory" && msg.content) {
+                const cat = (msg.category || "fact") as MemoryCategory;
+                onAddMemoryRef.current(cat, String(msg.content), "agent-tool");
+                setTimeline((prev) => [
+                  ...prev,
+                  {
+                    id: crypto.randomUUID(),
+                    kind: "memory",
+                    category: cat,
+                    content: String(msg.content),
+                    timestamp: stamp,
+                  },
+                ]);
+              } else if (msg.tool === "handoff_to_studio") {
+                const studio = (
+                  ["image", "video", "audio"].includes(msg.studio)
+                    ? msg.studio
+                    : "image"
+                ) as "image" | "video" | "audio";
+                setTimeline((prev) => [
+                  ...prev,
+                  {
+                    id: crypto.randomUUID(),
+                    kind: "handoff",
+                    studio,
+                    title: String(msg.title || "Creative Concept"),
+                    prompt: String(msg.prompt || ""),
+                    timestamp: stamp,
+                  },
+                ]);
+              } else if (msg.tool === "get_current_datetime" && msg.result) {
+                setTimeline((prev) => [
+                  ...prev,
+                  {
+                    id: crypto.randomUUID(),
+                    kind: "datetime",
+                    result: String(msg.result),
+                    timestamp: stamp,
+                  },
+                ]);
+              }
+            } else if (msg.type === "error") {
+              if (!isReadyRef.current) {
+                activateServerlessFallback();
+              } else {
+                setError(msg.message || "Live voice session error.");
+                setStatus("error");
+                cleanupSession(true);
+              }
+            } else if (msg.type === "closed") {
+              if (isReadyRef.current) {
+                cleanupSession(false);
+              }
+            }
+          } catch {
+            // Ignore malformed WS payloads
+          }
+        };
+
+        ws.onerror = () => {
+          if (!isReadyRef.current) {
+            activateServerlessFallback();
+          }
+        };
+
+        ws.onclose = () => {
+          if (wsRef.current !== ws) return;
+          if (isReadyRef.current) {
+            cleanupSession(false);
+          } else if (statusRef.current === "connecting") {
+            activateServerlessFallback();
+          }
+        };
+      }
 
       // Wire 16kHz PCM microphone capture (supports both WS streaming & Serverless VAD capture)
       const micSource = inputCtx.createMediaStreamSource(stream);

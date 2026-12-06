@@ -399,105 +399,104 @@ export function LiveTranslateStudio() {
       const wsUrl = getLiveTranslateWsUrl();
       if (/\.vercel\.app\b/i.test(wsUrl)) {
         activateServerlessFallback();
-        return;
-      }
+      } else {
+        const ws = new WebSocket(wsUrl);
+        wsRef.current = ws;
 
-      const ws = new WebSocket(wsUrl);
-      wsRef.current = ws;
-
-      connectTimeoutRef.current = window.setTimeout(() => {
-        if (!isReadyRef.current && wsRef.current === ws) {
-          activateServerlessFallback();
-        }
-      }, 4500);
-
-      ws.onopen = () => {
-        if (connectTimeoutRef.current !== null) {
-          window.clearTimeout(connectTimeoutRef.current);
-          connectTimeoutRef.current = window.setTimeout(() => {
-            if (!isReadyRef.current && wsRef.current === ws) {
-              activateServerlessFallback();
-            }
-          }, 8000);
-        }
-        ws.send(
-          JSON.stringify({
-            type: "start",
-            targetLanguageCode: targetLanguage,
-            echoTargetLanguage,
-            voiceName,
-            glossary: glossary.trim(),
-          })
-        );
-      };
-
-      ws.onmessage = (event) => {
-        try {
-          const msg = JSON.parse(String(event.data)) as {
-            type?: string;
-            text?: string;
-            audio?: string;
-            message?: string;
-            reason?: string;
-          };
-
-          if (msg.type === "ready") {
-            if (connectTimeoutRef.current !== null) {
-              window.clearTimeout(connectTimeoutRef.current);
-              connectTimeoutRef.current = null;
-            }
-            transportModeRef.current = "ws";
-            isReadyRef.current = true;
-            setStatus("live");
-          } else if (msg.type === "inputTranscript" && msg.text) {
-            liveInputRef.current += msg.text;
-            setLiveInput(liveInputRef.current);
-          } else if (msg.type === "outputTranscript" && msg.text) {
-            liveOutputRef.current += msg.text;
-            setLiveOutput(liveOutputRef.current);
-          } else if (msg.type === "audio" && msg.audio) {
-            play24kPcmChunk(msg.audio);
-          } else if (msg.type === "interrupted") {
-            stopPlaybackQueue();
-          } else if (msg.type === "turnComplete") {
-            flushCurrentTurn();
-          } else if (msg.type === "error") {
-            if (!isReadyRef.current) {
-              activateServerlessFallback();
-            } else {
-              setError(msg.message || "Live translation failed.");
-              cleanupSession("error");
-            }
-          } else if (msg.type === "closed") {
-            if (isReadyRef.current) {
-              cleanupSession("idle");
-            }
-          }
-        } catch {
-          // Ignore malformed WS message
-        }
-      };
-
-      ws.onerror = () => {
-        if (!isReadyRef.current) {
-          activateServerlessFallback();
-        }
-      };
-
-      ws.onclose = () => {
-        if (connectTimeoutRef.current !== null) {
-          window.clearTimeout(connectTimeoutRef.current);
-          connectTimeoutRef.current = null;
-        }
-        if (wsRef.current === ws) {
-          wsRef.current = null;
-          if (isReadyRef.current) {
-            cleanupSession("idle");
-          } else {
+        connectTimeoutRef.current = window.setTimeout(() => {
+          if (!isReadyRef.current && wsRef.current === ws) {
             activateServerlessFallback();
           }
-        }
-      };
+        }, 4500);
+
+        ws.onopen = () => {
+          if (connectTimeoutRef.current !== null) {
+            window.clearTimeout(connectTimeoutRef.current);
+            connectTimeoutRef.current = window.setTimeout(() => {
+              if (!isReadyRef.current && wsRef.current === ws) {
+                activateServerlessFallback();
+              }
+            }, 8000);
+          }
+          ws.send(
+            JSON.stringify({
+              type: "start",
+              targetLanguageCode: targetLanguage,
+              echoTargetLanguage,
+              voiceName,
+              glossary: glossary.trim(),
+            })
+          );
+        };
+
+        ws.onmessage = (event) => {
+          try {
+            const msg = JSON.parse(String(event.data)) as {
+              type?: string;
+              text?: string;
+              audio?: string;
+              message?: string;
+              reason?: string;
+            };
+
+            if (msg.type === "ready") {
+              if (connectTimeoutRef.current !== null) {
+                window.clearTimeout(connectTimeoutRef.current);
+                connectTimeoutRef.current = null;
+              }
+              transportModeRef.current = "ws";
+              isReadyRef.current = true;
+              setStatus("live");
+            } else if (msg.type === "inputTranscript" && msg.text) {
+              liveInputRef.current += msg.text;
+              setLiveInput(liveInputRef.current);
+            } else if (msg.type === "outputTranscript" && msg.text) {
+              liveOutputRef.current += msg.text;
+              setLiveOutput(liveOutputRef.current);
+            } else if (msg.type === "audio" && msg.audio) {
+              play24kPcmChunk(msg.audio);
+            } else if (msg.type === "interrupted") {
+              stopPlaybackQueue();
+            } else if (msg.type === "turnComplete") {
+              flushCurrentTurn();
+            } else if (msg.type === "error") {
+              if (!isReadyRef.current) {
+                activateServerlessFallback();
+              } else {
+                setError(msg.message || "Live translation failed.");
+                cleanupSession("error");
+              }
+            } else if (msg.type === "closed") {
+              if (isReadyRef.current) {
+                cleanupSession("idle");
+              }
+            }
+          } catch {
+            // Ignore malformed WS message
+          }
+        };
+
+        ws.onerror = () => {
+          if (!isReadyRef.current) {
+            activateServerlessFallback();
+          }
+        };
+
+        ws.onclose = () => {
+          if (connectTimeoutRef.current !== null) {
+            window.clearTimeout(connectTimeoutRef.current);
+            connectTimeoutRef.current = null;
+          }
+          if (wsRef.current === ws) {
+            wsRef.current = null;
+            if (isReadyRef.current) {
+              cleanupSession("idle");
+            } else {
+              activateServerlessFallback();
+            }
+          }
+        };
+      }
 
       const source = inputCtx.createMediaStreamSource(stream);
       const processor = inputCtx.createScriptProcessor(4096, 1, 1);

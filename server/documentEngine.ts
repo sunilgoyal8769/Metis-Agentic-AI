@@ -1,3 +1,4 @@
+import { createRequire } from "module";
 import crypto from "crypto";
 import fs from "fs";
 import os from "os";
@@ -27,7 +28,7 @@ import JSZip from "jszip";
 import mammoth from "mammoth";
 import Papa from "papaparse";
 import { degrees, PDFDocument, rgb, StandardFonts } from "pdf-lib";
-import PptxGenJS from "pptxgenjs";
+import type PptxGenJSType from "pptxgenjs";
 import {
   cleanHexColor,
   cleanXmlText,
@@ -1971,8 +1972,13 @@ export async function buildPptxFromDeckSpec(
   deck: PresentationDeckSpec,
   embeddedImages?: Array<{ slideIndex?: number; dataUri: string; label?: string }>
 ): Promise<Buffer> {
+  const requireCjs = createRequire(import.meta.url);
+  const loadedPptx = requireCjs("pptxgenjs") as
+    | typeof PptxGenJSType
+    | { default?: typeof PptxGenJSType };
   const PptxConstructor =
-    (PptxGenJS as unknown as { default?: typeof PptxGenJS }).default || PptxGenJS;
+    (loadedPptx as { default?: typeof PptxGenJSType }).default ||
+    (loadedPptx as typeof PptxGenJSType);
   const pptx = new PptxConstructor();
   pptx.layout = "LAYOUT_WIDE";
   pptx.author = "Metis Document Studio";

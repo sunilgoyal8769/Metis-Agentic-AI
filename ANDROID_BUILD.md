@@ -1,6 +1,6 @@
-# Building the Metis Android APK (v2.0)
+# Building the Metis Android APK (v2.1)
 
-This project includes both **Progressive Web App (PWA)** support for immediate installation on Android and a complete **Capacitor native Android Studio project** (`/android`) with native Android bridges for **all Metis workspaces** — including **Dialogue**, **Resume Studio**, **Document Studio**, **Music Studio**, **Medical Assistance**, **Live Voice**, **Live Translate**, **Agent & Memory**, **Deep Research**, and **Image/Video/Audio Studios**.
+This project includes both **Progressive Web App (PWA)** support for immediate installation on Android and a complete **Capacitor native Android Studio project** (`/android`) with native Android bridges for **all Metis workspaces** — including **Dialogue**, **Email/Username/OTP Auth & Guest Mode**, **Resume Studio**, **Document Studio**, **Music Studio**, **Medical Assistance**, **Live Voice**, **Live Translate**, **Agent & Memory**, **Deep Research**, and **Image/Video/Audio Studios**.
 
 ## What Is Enabled Natively in the Android APK
 

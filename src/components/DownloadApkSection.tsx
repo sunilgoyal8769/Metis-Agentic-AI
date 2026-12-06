@@ -4,7 +4,7 @@ import { useEffect, useState } from "react";
 import { formatBytes } from "../lib/api";
 
 const APK_DOWNLOAD_PATH = "/downloads/metis-android.apk";
-const APK_FILENAME = "Metis-v1.0.apk";
+const APK_FILENAME = "Metis-v2.1.apk";
 
 export function DownloadApkSection() {
   const [apkSize, setApkSize] = useState<string | null>(null);
@@ -61,7 +61,7 @@ export function DownloadApkSection() {
               Metis for Android
             </p>
             <p className="text-[11px] text-neutral-500 dark:text-neutral-400 mt-0.5 tabular-nums">
-              v1.0 • Android 7.0+{apkSize ? ` • ${apkSize}` : ""}
+              v2.1 • Android 7.0+{apkSize ? ` • ${apkSize}` : ""}
             </p>
           </div>
         </div>

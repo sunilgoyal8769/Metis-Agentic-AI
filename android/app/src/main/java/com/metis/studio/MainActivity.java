@@ -77,7 +77,7 @@ public class MainActivity extends BridgeActivity {
 
         @JavascriptInterface
         public String getAppVersion() {
-            return "2.0";
+            return "2.1";
         }
 
         @JavascriptInterface

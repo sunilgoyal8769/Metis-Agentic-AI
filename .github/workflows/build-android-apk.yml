@@ -39,6 +39,7 @@ jobs:
         run: |
           npm run build
           npx cap sync android
+          rm -rf android/app/src/main/assets/public/downloads
 
       - name: Compile debug APK
         working-directory: android
