@@ -6061,6 +6061,7 @@ apiApp.use((req, _res, next) => {
         : `/api${qs ? `?${qs}` : ""}`;
     } else if (
       parsed.pathname === "/api/index" ||
+      parsed.pathname === "/api/index.mjs" ||
       parsed.pathname === "/api/index.js"
     ) {
       const origHeader =
@@ -6068,14 +6069,17 @@ apiApp.use((req, _res, next) => {
         (req.headers["x-invoke-path"] as string) ||
         (req.headers["x-matched-path"] as string) ||
         "";
+      const qs = parsed.searchParams.toString();
       if (
         origHeader &&
         origHeader !== "/api/index" &&
+        origHeader !== "/api/index.mjs" &&
         origHeader !== "/api/index.js" &&
         origHeader.startsWith("/api/")
       ) {
-        const qs = parsed.searchParams.toString();
         req.url = `${origHeader}${qs ? `?${qs}` : ""}`;
+      } else {
+        req.url = `/api${qs ? `?${qs}` : ""}`;
       }
     }
   } catch {
