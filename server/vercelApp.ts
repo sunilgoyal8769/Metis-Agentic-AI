@@ -1151,6 +1151,15 @@ export function buildApiRouter(): express.Router {
   });
 
   // 0. Health / configuration check
+  router.get("/", (_req, res) => {
+    res.json({
+      ok: true,
+      service: "metis-api",
+      configured: Boolean(getApiKey()),
+      runtime: process.env.VERCEL ? "vercel" : "node",
+    });
+  });
+
   router.get("/health", (_req, res) => {
     res.json({
       ok: true,
