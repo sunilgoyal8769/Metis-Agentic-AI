@@ -18,7 +18,8 @@ import { WebSocketServer, type WebSocket } from "ws";
 import {
   buildApiRouter,
   METIS_FOUNDER_IDENTITY_PROMPT,
-} from "./api/index.ts";
+} from "./server/vercelApp.ts";
+import { buildAccountRouter } from "./server/accountRouter.ts";
 import { buildDocumentRouter } from "./server/documentRouter.ts";
 import { buildMusicRouter } from "./server/musicRouter.ts";
 import { buildResumeRouter } from "./server/resumeRouter.ts";
@@ -796,6 +797,7 @@ async function startServer(): Promise<void> {
   app.use("/api/documents", buildDocumentRouter());
   app.use("/api/music", buildMusicRouter());
   app.use("/api/resume", buildResumeRouter());
+  app.use("/api", buildAccountRouter());
   app.use("/api", buildApiRouter());
 
   // Serve the compiled Android APK with the proper package-archive MIME type

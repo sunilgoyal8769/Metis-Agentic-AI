@@ -10,9 +10,10 @@ import {
   Type,
   type FunctionDeclaration,
 } from "@google/genai";
-import { buildDocumentRouter } from "../server/documentRouter.ts";
-import { buildMusicRouter } from "../server/musicRouter.ts";
-import { buildResumeRouter } from "../server/resumeRouter.ts";
+import { buildAccountRouter } from "./accountRouter.ts";
+import { buildDocumentRouter } from "./documentRouter.ts";
+import { buildMusicRouter } from "./musicRouter.ts";
+import { buildResumeRouter } from "./resumeRouter.ts";
 
 // ---------------------------------------------------------------------------
 // Media Synthesis & SVG Sanitization Helpers (inlined so api/index.ts has
@@ -5781,6 +5782,7 @@ apiApp.use((req, res, next) => {
   next();
 });
 
+const accountRouter = buildAccountRouter();
 const documentRouter = buildDocumentRouter();
 const musicRouter = buildMusicRouter();
 const resumeRouter = buildResumeRouter();
@@ -5792,6 +5794,8 @@ apiApp.use("/api/music", musicRouter);
 apiApp.use("/music", musicRouter);
 apiApp.use("/api/resume", resumeRouter);
 apiApp.use("/resume", resumeRouter);
+apiApp.use("/api", accountRouter);
+apiApp.use("/", accountRouter);
 apiApp.use("/api", sharedRouter);
 apiApp.use("/", sharedRouter);
 

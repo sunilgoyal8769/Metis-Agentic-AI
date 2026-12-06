@@ -5,6 +5,7 @@ import {
   Film,
   Image as ImageIcon,
   Languages,
+  LogIn,
   Menu,
   MessageSquare,
   Moon,
@@ -18,7 +19,20 @@ import {
   Workflow,
   X,
 } from "lucide-react";
-import { type ComponentType, lazy, Suspense, useEffect, useState } from "react";
+import { onIdTokenChanged } from "firebase/auth";
+import {
+  type ComponentType,
+  lazy,
+  Suspense,
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+} from "react";
+import {
+  AccountAuthModal,
+  AccountProfileModal,
+} from "./components/AccountAuthModal";
 import { AgentStudio } from "./components/AgentStudio";
 import { AnalyzeStudio } from "./components/AnalyzeStudio";
 import { AudioStudio } from "./components/AudioStudio";
@@ -65,7 +79,20 @@ import {
 import { SearchMatchStudio } from "./components/SearchMatchStudio";
 import { StudioGalleryDrawer } from "./components/StudioGalleryDrawer";
 import { VideoStudio } from "./components/VideoStudio";
+import {
+  batchImportChatsToSqlApi,
+  deleteChatSessionFromSqlApi,
+  deleteMemoryFromSqlApi,
+  fetchAccountBootstrapApi,
+  saveChatSessionToSqlApi,
+  setInMemoryAuthToken,
+  syncGoogleAccountApi,
+  syncMemoriesToSqlApi,
+  type AccountUserProfile,
+} from "./lib/accountApi";
 import { formatTimeAgo } from "./lib/api";
+import { auth, signOutMedicalAccount } from "./lib/firebase";
+import { mergeGuestAndRemoteSessions } from "./lib/sessionMerge";
 import type {
   ChatSession,
   GeneratedAsset,
@@ -77,6 +104,7 @@ import type {
 const SESSIONS_STORAGE_KEY = "metis_sessions_v1";
 const MEMORIES_STORAGE_KEY = "metis_memories_v1";
 const THEME_STORAGE_KEY = "metis_theme_v1";
+const GUEST_MODE_KEY = "metis_guest_mode_v1";
 
 function createFreshSession(): ChatSession {
   return {
@@ -189,6 +217,151 @@ export default function App() {
   } | null>(null);
   const [incomingEditorImage, setIncomingEditorImage] =
     useState<IncomingEditorImage | null>(null);
+  const [accountUser, setAccountUser] = useState<AccountUserProfile | null>(null);
+  const [authToken, setAuthToken] = useState<string | null>(null);
+  const [guestMode, setGuestMode] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem(GUEST_MODE_KEY) === "1";
+    } catch {
+      return false;
+    }
+  });
+  const [authModalOpen, setAuthModalOpen] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem(GUEST_MODE_KEY) !== "1";
+    } catch {
+      return true;
+    }
+  });
+  const [profileModalOpen, setProfileModalOpen] = useState(false);
+
+  const authTokenRef = useRef<string | null>(null);
+  const sqlHydratedRef = useRef<boolean>(false);
+  const sessionsRef = useRef<ChatSession[]>(sessions);
+  const activeSessionIdRef = useRef<string>(activeSessionId);
+  const memoriesRef = useRef<MemoryItem[]>(memories);
+
+  useEffect(() => {
+    authTokenRef.current = authToken;
+  }, [authToken]);
+
+  useEffect(() => {
+    sessionsRef.current = sessions;
+  }, [sessions]);
+
+  useEffect(() => {
+    activeSessionIdRef.current = activeSessionId;
+  }, [activeSessionId]);
+
+  useEffect(() => {
+    memoriesRef.current = memories;
+  }, [memories]);
+
+  const setPersistedGuestMode = useCallback((enabled: boolean) => {
+    setGuestMode(enabled);
+    try {
+      localStorage.setItem(GUEST_MODE_KEY, enabled ? "1" : "0");
+    } catch {
+      // Ignore storage errors
+    }
+  }, []);
+
+  const hydrateFromSql = useCallback(
+    async (user: AccountUserProfile, token: string) => {
+      sqlHydratedRef.current = false;
+      setAccountUser(user);
+      setAuthToken(token);
+      setInMemoryAuthToken(token);
+      setPersistedGuestMode(false);
+      setAuthModalOpen(false);
+      if (user.preferredTheme === "light") setDarkMode(false);
+      else if (user.preferredTheme === "dark") setDarkMode(true);
+
+      try {
+        const payload = await fetchAccountBootstrapApi(token);
+        if (payload.user) {
+          setAccountUser(payload.user);
+        }
+
+        const remoteSessions = Array.isArray(payload.sessions)
+          ? payload.sessions
+          : [];
+
+        // Merge with the latest local guest dialogues so zero messages,
+        // attachments, or active dialogue context are ever lost on sign-in
+        const { mergedSessions, sessionsToSync, preservedActiveSessionId } =
+          mergeGuestAndRemoteSessions(
+            sessionsRef.current,
+            remoteSessions,
+            activeSessionIdRef.current
+          );
+
+        if (mergedSessions.length > 0) {
+          setSessions(mergedSessions);
+          if (preservedActiveSessionId) {
+            setActiveSessionId(preservedActiveSessionId);
+          }
+        }
+
+        if (sessionsToSync.length > 0) {
+          await batchImportChatsToSqlApi(token, sessionsToSync).catch(() => {});
+        }
+
+        const remoteMemories = Array.isArray(payload.memories)
+          ? payload.memories
+          : [];
+        const seenMemContent = new Set(
+          remoteMemories.map((m) => m.content.trim().toLowerCase())
+        );
+        const localOnlyMemories = memoriesRef.current.filter(
+          (m) => !seenMemContent.has(m.content.trim().toLowerCase())
+        );
+        const mergedMemories = [...remoteMemories, ...localOnlyMemories].slice(
+          0,
+          80
+        );
+        if (mergedMemories.length > 0) {
+          setMemories(mergedMemories);
+        }
+        if (localOnlyMemories.length > 0) {
+          await syncMemoriesToSqlApi(token, mergedMemories).catch(() => {});
+        }
+      } catch {
+        // Keep all current local guest sessions intact if remote hydration is unavailable
+      } finally {
+        sqlHydratedRef.current = true;
+      }
+    },
+    [setPersistedGuestMode]
+  );
+
+  useEffect(() => {
+    const unsubscribe = onIdTokenChanged(auth, async (fbUser) => {
+      if (!fbUser) return;
+      // Do not overwrite an active email/password session
+      if (authTokenRef.current?.startsWith("metis_v1.")) return;
+
+      try {
+        // If already hydrated with a Firebase session, silently keep the refreshed token in sync
+        if (authTokenRef.current) {
+          const refreshedToken = await fbUser.getIdToken();
+          if (refreshedToken && refreshedToken !== authTokenRef.current) {
+            setAuthToken(refreshedToken);
+            setInMemoryAuthToken(refreshedToken);
+          }
+          return;
+        }
+
+        // Initial session restore: force-refresh so an expired cached token is never sent
+        const freshIdToken = await fbUser.getIdToken(true);
+        const synced = await syncGoogleAccountApi(freshIdToken);
+        await hydrateFromSql(synced.user, freshIdToken);
+      } catch {
+        // Ignore silent sync failures; user can still use Guest Mode or sign in
+      }
+    });
+    return () => unsubscribe();
+  }, [hydrateFromSql]);
 
   useEffect(() => {
     document.documentElement.classList.toggle("dark", darkMode);
@@ -235,6 +408,14 @@ export default function App() {
 
   useEffect(() => {
     const onAndroidBack = () => {
+      if (profileModalOpen) {
+        setProfileModalOpen(false);
+        return;
+      }
+      if (authModalOpen) {
+        setAuthModalOpen(false);
+        return;
+      }
       if (mobileNavOpen) {
         setMobileNavOpen(false);
         return;
@@ -249,10 +430,29 @@ export default function App() {
     };
     window.addEventListener("metis-android-back", onAndroidBack);
     return () => window.removeEventListener("metis-android-back", onAndroidBack);
-  }, [mobileNavOpen, galleryOpen, activeTab]);
+  }, [profileModalOpen, authModalOpen, mobileNavOpen, galleryOpen, activeTab]);
 
   const activeSession =
     sessions.find((s) => s.id === activeSessionId) || sessions[0];
+
+  // Debounced SQL persistence for active chat session
+  useEffect(() => {
+    if (!authToken || !sqlHydratedRef.current) return;
+    if (!activeSession || activeSession.messages.length === 0) return;
+    const timer = window.setTimeout(() => {
+      void saveChatSessionToSqlApi(authToken, activeSession).catch(() => {});
+    }, 1200);
+    return () => window.clearTimeout(timer);
+  }, [authToken, activeSession]);
+
+  // Debounced SQL persistence for memories
+  useEffect(() => {
+    if (!authToken || !sqlHydratedRef.current) return;
+    const timer = window.setTimeout(() => {
+      void syncMemoriesToSqlApi(authToken, memories).catch(() => {});
+    }, 1200);
+    return () => window.clearTimeout(timer);
+  }, [authToken, memories]);
 
   const handleUpdateActiveSession = (
     updater: (prev: ChatSession) => ChatSession
@@ -311,10 +511,16 @@ export default function App() {
 
   const handleDeleteMemory = (id: string) => {
     setMemories((prev) => prev.filter((m) => m.id !== id));
+    if (authToken) {
+      void deleteMemoryFromSqlApi(authToken, id).catch(() => {});
+    }
   };
 
   const handleClearMemories = () => {
     setMemories([]);
+    if (authToken) {
+      void syncMemoriesToSqlApi(authToken, []).catch(() => {});
+    }
   };
 
   const handleNewSession = () => {
@@ -338,6 +544,26 @@ export default function App() {
       }
       return remaining;
     });
+    if (authToken) {
+      void deleteChatSessionFromSqlApi(authToken, id).catch(() => {});
+    }
+  };
+
+  const handleContinueAsGuest = () => {
+    setPersistedGuestMode(true);
+    setAuthModalOpen(false);
+  };
+
+  const handleSignOut = async () => {
+    sqlHydratedRef.current = false;
+    setAccountUser(null);
+    setAuthToken(null);
+    setInMemoryAuthToken(null);
+    setProfileModalOpen(false);
+    setPersistedGuestMode(true);
+    if (auth.currentUser) {
+      await signOutMedicalAccount().catch(() => {});
+    }
   };
 
   const handleSaveAsset = (asset: GeneratedAsset) => {
@@ -609,6 +835,35 @@ export default function App() {
                 <Moon className="w-4 h-4" />
               )}
             </button>
+
+            {accountUser ? (
+              <button
+                type="button"
+                onClick={() => setProfileModalOpen(true)}
+                aria-label="Open account profile"
+                className="inline-flex items-center gap-2 pl-1.5 pr-2.5 py-1 rounded-lg border border-neutral-200 dark:border-white/10 bg-white dark:bg-[#13161B] hover:border-[#1D4ED8]/50 dark:hover:border-cyan-400/50 text-xs font-medium text-neutral-800 dark:text-neutral-200 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                <span className="w-6 h-6 rounded-md bg-[#1D4ED8] text-white text-[11px] font-semibold inline-flex items-center justify-center uppercase shrink-0">
+                  {(accountUser.displayName || accountUser.email || "U")
+                    .trim()
+                    .slice(0, 2)}
+                </span>
+                <span className="hidden sm:inline max-w-[130px] truncate">
+                  {accountUser.username
+                    ? `@${accountUser.username}`
+                    : accountUser.displayName || accountUser.email}
+                </span>
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={() => setAuthModalOpen(true)}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#1D4ED8] hover:bg-[#1E40AF] text-white text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                <LogIn className="w-3.5 h-3.5" />
+                <span>Sign In</span>
+              </button>
+            )}
           </div>
         </header>
 
@@ -773,6 +1028,35 @@ export default function App() {
         onOpenInEditor={(asset) =>
           handleOpenInEditor(asset.dataUrl, asset.mimeType, asset.title)
         }
+      />
+
+      <AccountAuthModal
+        open={authModalOpen}
+        guestMode={guestMode}
+        guestDialogueCount={
+          sessions.filter(
+            (s) => s.messages.length > 0 || s.systemInstruction.trim().length > 0
+          ).length
+        }
+        onToggleGuestMode={setPersistedGuestMode}
+        onClose={() => setAuthModalOpen(false)}
+        onContinueAsGuest={handleContinueAsGuest}
+        onAuthenticated={(user, token) => {
+          void hydrateFromSql(user, token);
+        }}
+      />
+
+      <AccountProfileModal
+        open={profileModalOpen}
+        user={accountUser}
+        token={authToken}
+        chatCount={sessions.filter((s) => s.messages.length > 0).length}
+        memoryCount={memories.length}
+        onClose={() => setProfileModalOpen(false)}
+        onUpdated={(updated) => setAccountUser(updated)}
+        onSignOut={() => {
+          void handleSignOut();
+        }}
       />
 
       <OfflineIndicator />
