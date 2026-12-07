@@ -6,7 +6,7 @@ var __export = (target, all) => {
 
 // server/vercelApp.ts
 import "dotenv/config";
-import crypto7 from "crypto";
+import crypto8 from "crypto";
 import express5 from "express";
 import fs6 from "fs";
 import multer4 from "multer";
@@ -18,7 +18,7 @@ import {
 } from "@google/genai";
 
 // server/accountRouter.ts
-import crypto3 from "crypto";
+import crypto4 from "crypto";
 import express from "express";
 
 // src/db/index.ts
@@ -886,11 +886,10 @@ async function deleteWorkspaceItem(uid, itemId) {
 }
 
 // src/middleware/auth.ts
-import crypto2 from "crypto";
+import crypto3 from "crypto";
 
 // src/lib/firebase-admin.ts
-import { initializeApp, getApps } from "firebase-admin/app";
-import { getAuth } from "firebase-admin/auth";
+import crypto2 from "crypto";
 
 // firebase-applet-config.json
 var firebase_applet_config_default = {
@@ -907,15 +906,151 @@ var firebase_applet_config_default = {
 };
 
 // src/lib/firebase-admin.ts
-if (!getApps().length) {
-  initializeApp({
-    projectId: firebase_applet_config_default.projectId
-  });
+var FIREBASE_CERTS_URL = "https://www.googleapis.com/robot/v1/metadata/x509/securetoken@system.gserviceaccount.com";
+var certCache = null;
+var firebaseAdminUnavailable = false;
+var firebaseAdminWarned = false;
+function createAuthError(code, message) {
+  const err = new Error(message);
+  err.code = code;
+  return err;
 }
-var adminAuth = getAuth();
+function parseMaxAgeSeconds(cacheControl) {
+  if (!cacheControl) return 300;
+  const match = cacheControl.match(/max-age=(\d+)/i);
+  if (!match) return 300;
+  const seconds = Number(match[1]);
+  return Number.isFinite(seconds) && seconds > 0 ? Math.max(60, seconds) : 300;
+}
+async function getFirebasePublicCerts(forceRefresh = false) {
+  const now = Date.now();
+  if (!forceRefresh && certCache && now < certCache.expiresAt) {
+    return certCache.certs;
+  }
+  const res = await fetch(FIREBASE_CERTS_URL);
+  if (!res.ok) {
+    if (certCache) return certCache.certs;
+    throw createAuthError(
+      "auth/internal-error",
+      `Failed to fetch Firebase public certificates (${res.status}).`
+    );
+  }
+  const certs = await res.json();
+  const ttlSec = parseMaxAgeSeconds(res.headers.get("cache-control"));
+  certCache = {
+    certs,
+    fetchedAt: now,
+    expiresAt: now + ttlSec * 1e3
+  };
+  return certs;
+}
+async function verifyFirebaseIdTokenWithCrypto(token, projectId) {
+  const parts = token.split(".");
+  if (parts.length !== 3 || !parts[0] || !parts[1] || !parts[2]) {
+    throw createAuthError("auth/argument-error", "Invalid Firebase ID token format.");
+  }
+  const [headerB64, payloadB64, signatureB64] = parts;
+  let header;
+  let payload;
+  try {
+    header = JSON.parse(Buffer.from(headerB64, "base64url").toString("utf8"));
+    payload = JSON.parse(Buffer.from(payloadB64, "base64url").toString("utf8"));
+  } catch {
+    throw createAuthError("auth/argument-error", "Malformed Firebase ID token encoding.");
+  }
+  if (header.alg !== "RS256" || typeof header.kid !== "string" || !header.kid) {
+    throw createAuthError("auth/argument-error", "Unsupported Firebase ID token header.");
+  }
+  let certs = await getFirebasePublicCerts(false);
+  let certPem = certs[header.kid];
+  if (!certPem) {
+    const canRefresh = !certCache || Date.now() - certCache.fetchedAt > 5e3;
+    if (canRefresh) {
+      certs = await getFirebasePublicCerts(true);
+      certPem = certs[header.kid];
+    }
+  }
+  if (!certPem) {
+    throw createAuthError("auth/argument-error", "Unknown Firebase ID token key ID.");
+  }
+  const verifier = crypto2.createVerify("RSA-SHA256");
+  verifier.update(`${headerB64}.${payloadB64}`);
+  verifier.end();
+  const isValidSig = verifier.verify(
+    certPem,
+    Buffer.from(signatureB64, "base64url")
+  );
+  if (!isValidSig) {
+    throw createAuthError("auth/argument-error", "Invalid Firebase ID token signature.");
+  }
+  const nowSec = Math.floor(Date.now() / 1e3);
+  const exp = typeof payload.exp === "number" ? payload.exp : Number(payload.exp);
+  if (!Number.isFinite(exp) || exp <= nowSec) {
+    throw createAuthError("auth/id-token-expired", "Firebase ID token has expired.");
+  }
+  const iat = typeof payload.iat === "number" ? payload.iat : Number(payload.iat);
+  if (!Number.isFinite(iat) || iat > nowSec + 300) {
+    throw createAuthError("auth/argument-error", "Invalid Firebase ID token issued-at time.");
+  }
+  if (payload.auth_time !== void 0) {
+    const authTime = typeof payload.auth_time === "number" ? payload.auth_time : Number(payload.auth_time);
+    if (!Number.isFinite(authTime) || authTime > nowSec + 300) {
+      throw createAuthError("auth/argument-error", "Invalid Firebase ID token auth_time.");
+    }
+  }
+  if (payload.aud !== projectId) {
+    throw createAuthError("auth/argument-error", "Firebase ID token audience mismatch.");
+  }
+  if (payload.iss !== `https://securetoken.google.com/${projectId}`) {
+    throw createAuthError("auth/argument-error", "Firebase ID token issuer mismatch.");
+  }
+  const sub = payload.sub;
+  if (typeof sub !== "string" || sub.length === 0 || sub.length > 128) {
+    throw createAuthError("auth/argument-error", "Invalid Firebase ID token subject.");
+  }
+  return {
+    ...payload,
+    uid: sub,
+    email: typeof payload.email === "string" ? payload.email : void 0,
+    name: typeof payload.name === "string" ? payload.name : void 0
+  };
+}
+async function verifyFirebaseIdToken(token) {
+  const projectId = firebase_applet_config_default.projectId;
+  if (!firebaseAdminUnavailable) {
+    let adminVerify = null;
+    try {
+      const [{ initializeApp, getApps }, { getAuth }] = await Promise.all([
+        import("firebase-admin/app"),
+        import("firebase-admin/auth")
+      ]);
+      if (!getApps().length) {
+        initializeApp({ projectId });
+      }
+      const auth = getAuth();
+      adminVerify = (idToken) => auth.verifyIdToken(idToken);
+    } catch (err) {
+      firebaseAdminUnavailable = true;
+      if (!firebaseAdminWarned) {
+        firebaseAdminWarned = true;
+        console.warn(
+          "firebase-admin unavailable in this Node runtime; using native crypto JWT verifier:",
+          err instanceof Error ? err.message : String(err)
+        );
+      }
+    }
+    if (adminVerify) {
+      return await adminVerify(token);
+    }
+  }
+  return verifyFirebaseIdTokenWithCrypto(token, projectId);
+}
+var adminAuth = {
+  verifyIdToken: verifyFirebaseIdToken
+};
 
 // src/middleware/auth.ts
-var FALLBACK_SESSION_SECRET = crypto2.randomBytes(32).toString("hex");
+var FALLBACK_SESSION_SECRET = crypto3.randomBytes(32).toString("hex");
 function getSessionSecret() {
   return (process.env.AUTH_SESSION_SECRET || "").trim() || FALLBACK_SESSION_SECRET;
 }
@@ -929,7 +1064,7 @@ function signEmailSessionToken(user) {
     exp: Date.now() + SESSION_TTL_MS
   };
   const encodedPayload = Buffer.from(JSON.stringify(payload), "utf8").toString("base64url");
-  const sig = crypto2.createHmac("sha256", getSessionSecret()).update(encodedPayload).digest("base64url");
+  const sig = crypto3.createHmac("sha256", getSessionSecret()).update(encodedPayload).digest("base64url");
   return `metis_v1.${encodedPayload}.${sig}`;
 }
 function verifyEmailSessionToken(token) {
@@ -937,10 +1072,10 @@ function verifyEmailSessionToken(token) {
   const parts = token.split(".");
   if (parts.length !== 3) return null;
   const [, encodedPayload, providedSig] = parts;
-  const expectedSig = crypto2.createHmac("sha256", getSessionSecret()).update(encodedPayload).digest("base64url");
+  const expectedSig = crypto3.createHmac("sha256", getSessionSecret()).update(encodedPayload).digest("base64url");
   const providedBuf = Buffer.from(providedSig, "utf8");
   const expectedBuf = Buffer.from(expectedSig, "utf8");
-  if (providedBuf.length !== expectedBuf.length || !crypto2.timingSafeEqual(providedBuf, expectedBuf)) {
+  if (providedBuf.length !== expectedBuf.length || !crypto3.timingSafeEqual(providedBuf, expectedBuf)) {
     return null;
   }
   try {
@@ -1150,7 +1285,7 @@ async function issueOtpForEmail(cleanEmail, purpose) {
     cooldownErr.retryAfterSeconds = retryAfterSeconds;
     throw cooldownErr;
   }
-  const code = crypto3.randomInt(1e5, 1e6).toString();
+  const code = crypto4.randomInt(1e5, 1e6).toString();
   const codeHash = hashPassword(code);
   const expiresAtMs = now + OTP_TTL_MS;
   await sendLoginOtpEmail({
@@ -1804,7 +1939,8 @@ import path4 from "path";
 import Papa3 from "papaparse";
 
 // server/documentEngine.ts
-import crypto5 from "crypto";
+import { createRequire } from "module";
+import crypto6 from "crypto";
 import fs from "fs";
 import os from "os";
 import path2 from "path";
@@ -1832,10 +1968,9 @@ import JSZip2 from "jszip";
 import mammoth2 from "mammoth";
 import Papa2 from "papaparse";
 import { degrees, PDFDocument as PDFDocument2, rgb, StandardFonts } from "pdf-lib";
-import PptxGenJS from "pptxgenjs";
 
 // server/documentValidator.ts
-import crypto4 from "crypto";
+import crypto5 from "crypto";
 import path from "path";
 import ExcelJS from "exceljs";
 import JSZip from "jszip";
@@ -1854,7 +1989,7 @@ function cleanHexColor(input, fallback = "1D4ED8") {
   return fallback;
 }
 function sha256Buffer(buffer) {
-  return crypto4.createHash("sha256").update(buffer).digest("hex");
+  return crypto5.createHash("sha256").update(buffer).digest("hex");
 }
 function inspectBinarySignature(buffer) {
   if (!Buffer.isBuffer(buffer) || buffer.length === 0) return "EMPTY";
@@ -2580,7 +2715,7 @@ function saveBufferToVault(params) {
       return existing;
     }
   }
-  const id = `doc_${crypto5.randomUUID().replace(/-/g, "").slice(0, 20)}`;
+  const id = `doc_${crypto6.randomUUID().replace(/-/g, "").slice(0, 20)}`;
   const storedFileName = `${id}.${params.format}`;
   const fullPath = resolveVaultFilePath(storedFileName);
   writeBinaryFileAtomic(fullPath, params.buffer);
@@ -2672,7 +2807,7 @@ function createVaultFolder(name, color = "#1D4ED8") {
   const index = readVaultIndex();
   const now = Date.now();
   const folder = {
-    id: `folder_${crypto5.randomUUID().replace(/-/g, "").slice(0, 14)}`,
+    id: `folder_${crypto6.randomUUID().replace(/-/g, "").slice(0, 14)}`,
     name: name.trim().slice(0, 80) || "Untitled Folder",
     color: color.trim().slice(0, 30) || "#1D4ED8",
     createdAt: now,
@@ -3864,7 +3999,9 @@ var PPTX_THEMES = {
   }
 };
 async function buildPptxFromDeckSpec(deck, embeddedImages) {
-  const PptxConstructor = PptxGenJS.default || PptxGenJS;
+  const requireCjs = createRequire(import.meta.url);
+  const loadedPptx = requireCjs("pptxgenjs");
+  const PptxConstructor = loadedPptx.default || loadedPptx;
   const pptx = new PptxConstructor();
   pptx.layout = "LAYOUT_WIDE";
   pptx.author = "Metis Document Studio";
@@ -7324,7 +7461,7 @@ import path6 from "path";
 
 // server/musicEngine.ts
 import { execFile } from "child_process";
-import crypto6 from "crypto";
+import crypto7 from "crypto";
 import fs4 from "fs";
 import os4 from "os";
 import path5 from "path";
@@ -7461,7 +7598,7 @@ function getMusicTrack(id) {
 function createMusicFolder(name, color = "#1D4ED8") {
   const idx = readMusicIndex();
   const folder = {
-    id: `mfolder_${crypto6.randomBytes(6).toString("hex")}`,
+    id: `mfolder_${crypto7.randomBytes(6).toString("hex")}`,
     name: String(name || "New Folder").trim().slice(0, 60) || "New Folder",
     color: /^#[0-9a-fA-F]{6}$/.test(color) ? color : "#1D4ED8",
     createdAt: Date.now(),
@@ -7485,7 +7622,7 @@ function deleteMusicFolder(folderId) {
 }
 function saveAudioToVault(params) {
   ensureMusicVaultDir();
-  const id = `trk_${crypto6.randomBytes(8).toString("hex")}`;
+  const id = `trk_${crypto7.randomBytes(8).toString("hex")}`;
   const storedFileName = `${id}.${params.format}`;
   const filePath = resolveMusicPath(storedFileName);
   fs4.writeFileSync(filePath, params.buffer);
@@ -7754,7 +7891,7 @@ async function convertAudioBuffer(params) {
       actualFormat: detectedFmt
     };
   }
-  const tmpOut = resolveMusicPath(`tmp_conv_${crypto6.randomBytes(6).toString("hex")}.${params.targetFormat}`);
+  const tmpOut = resolveMusicPath(`tmp_conv_${crypto7.randomBytes(6).toString("hex")}.${params.targetFormat}`);
   const sr = [22050, 44100, 48e3].includes(Number(params.sampleRate)) ? Number(params.sampleRate) : 44100;
   const br = [128, 192, 256, 320].includes(Number(params.bitrateKbps)) ? Number(params.bitrateKbps) : 256;
   try {
@@ -7780,7 +7917,7 @@ async function convertAudioBuffer(params) {
   }
 }
 async function renderVisualizerMp4(params) {
-  const tmpOut = resolveMusicPath(`tmp_vis_${crypto6.randomBytes(6).toString("hex")}.mp4`);
+  const tmpOut = resolveMusicPath(`tmp_vis_${crypto7.randomBytes(6).toString("hex")}.mp4`);
   try {
     const style = params.style || "waveform";
     const filter = style === "spectrum" ? "[0:a]showfreqs=s=1280x720:mode=bar:fscale=log:ascale=cbrt:colors=0x1D4ED8|0x06B6D4,format=yuv420p[v]" : style === "circular" ? "[0:a]avectorscope=s=1280x720:mode=polar:draw=line:rc=30:gc=180:bc=240:rf=15:gf=40:bf=80,format=yuv420p[v]" : "[0:a]showwaves=s=1280x720:mode=cline:rate=30:colors=0x1D4ED8|0x06B6D4,format=yuv420p[v]";
@@ -7815,7 +7952,7 @@ async function renderVisualizerMp4(params) {
 }
 async function processMasteringChain(inputPath, options) {
   const fmt = options.outputFormat === "wav" ? "wav" : "mp3";
-  const tmpOut = resolveMusicPath(`tmp_master_${crypto6.randomBytes(6).toString("hex")}.${fmt}`);
+  const tmpOut = resolveMusicPath(`tmp_master_${crypto7.randomBytes(6).toString("hex")}.${fmt}`);
   const profileDefaults = {
     streaming: { lufs: -14, tp: -1, bass: 1.2, mid: 0.4, treble: 1.4, width: 1.15, compRatio: 2.5 },
     podcast: { lufs: -16, tp: -1.5, bass: -1.5, mid: 2.8, treble: 1.2, width: 1, compRatio: 3.5 },
@@ -7918,7 +8055,7 @@ async function processMasteringChain(inputPath, options) {
 }
 async function processAudioEdit(inputPath, ops) {
   const fmt = ops.outputFormat || "mp3";
-  const tmpOut = resolveMusicPath(`tmp_edit_${crypto6.randomBytes(6).toString("hex")}.${fmt}`);
+  const tmpOut = resolveMusicPath(`tmp_edit_${crypto7.randomBytes(6).toString("hex")}.${fmt}`);
   const origDur = await probeAudioDuration(inputPath) || 10;
   const startSec = Math.max(0, Number(ops.trimStartSec) || 0);
   const endSec = ops.trimEndSec && Number(ops.trimEndSec) > startSec ? Math.min(origDur, Number(ops.trimEndSec)) : origDur;
@@ -8094,7 +8231,7 @@ async function mixMultitrackAudio(tracks, mode, outputFormat = "mp3") {
       actualFormat: "wav"
     };
   }
-  const tmpOut = resolveMusicPath(`tmp_mix_${crypto6.randomBytes(6).toString("hex")}.${outputFormat}`);
+  const tmpOut = resolveMusicPath(`tmp_mix_${crypto7.randomBytes(6).toString("hex")}.${outputFormat}`);
   try {
     const args = [];
     for (const t of tracks) {
@@ -8184,9 +8321,9 @@ async function processVocalTrack(params) {
       actualFormat: "wav"
     };
   }
-  const tmpIn = resolveMusicPath(`tmp_vin_${crypto6.randomBytes(6).toString("hex")}.wav`);
-  const tmpProc = resolveMusicPath(`tmp_vproc_${crypto6.randomBytes(6).toString("hex")}.mp3`);
-  const tmpMixed = resolveMusicPath(`tmp_vmix_${crypto6.randomBytes(6).toString("hex")}.mp3`);
+  const tmpIn = resolveMusicPath(`tmp_vin_${crypto7.randomBytes(6).toString("hex")}.wav`);
+  const tmpProc = resolveMusicPath(`tmp_vproc_${crypto7.randomBytes(6).toString("hex")}.mp3`);
+  const tmpMixed = resolveMusicPath(`tmp_vmix_${crypto7.randomBytes(6).toString("hex")}.mp3`);
   fs4.writeFileSync(tmpIn, params.vocalWavBuffer);
   try {
     const filters = ["highpass=f=85"];
@@ -8322,8 +8459,8 @@ async function processRemixTransform(params) {
       actualFormat: "wav"
     };
   }
-  const tmpOut = resolveMusicPath(`tmp_rmx_${crypto6.randomBytes(6).toString("hex")}.mp3`);
-  const tmpLayer = resolveMusicPath(`tmp_rmxlayer_${crypto6.randomBytes(6).toString("hex")}.wav`);
+  const tmpOut = resolveMusicPath(`tmp_rmx_${crypto7.randomBytes(6).toString("hex")}.mp3`);
+  const tmpLayer = resolveMusicPath(`tmp_rmxlayer_${crypto7.randomBytes(6).toString("hex")}.wav`);
   try {
     const chain = [];
     if (params.mode === "instrumental") {
@@ -8783,7 +8920,7 @@ async function renderCompositionToMp3AndMidi(spec) {
     };
   }
   const wavBuf = encodeStereoWav(left, right, sampleRate);
-  const tmpWav = resolveMusicPath(`tmp_comp_${crypto6.randomBytes(6).toString("hex")}.wav`);
+  const tmpWav = resolveMusicPath(`tmp_comp_${crypto7.randomBytes(6).toString("hex")}.wav`);
   fs4.writeFileSync(tmpWav, wavBuf);
   try {
     const converted = await convertAudioBuffer({
@@ -8848,7 +8985,7 @@ async function renderBeatPatternToMp3AndMidi(pattern, loops = 4) {
       actualFormat: "wav"
     };
   }
-  const tmpWav = resolveMusicPath(`tmp_beat_${crypto6.randomBytes(6).toString("hex")}.wav`);
+  const tmpWav = resolveMusicPath(`tmp_beat_${crypto7.randomBytes(6).toString("hex")}.wav`);
   fs4.writeFileSync(tmpWav, wavBuf);
   try {
     const converted = await convertAudioBuffer({
@@ -8946,7 +9083,7 @@ async function renderSfxToMp3(spec) {
   if (!isFfmpegAvailable()) {
     return { mp3Buffer: wavBuf, durationSec: Math.round(dur * 10) / 10, actualFormat: "wav" };
   }
-  const tmpWav = resolveMusicPath(`tmp_sfx_${crypto6.randomBytes(6).toString("hex")}.wav`);
+  const tmpWav = resolveMusicPath(`tmp_sfx_${crypto7.randomBytes(6).toString("hex")}.wav`);
   fs4.writeFileSync(tmpWav, wavBuf);
   try {
     const converted = await convertAudioBuffer({
@@ -14889,7 +15026,7 @@ ${plainScript}` }] }],
               status: "completed",
               videoBase64: videoPart.data,
               mimeType: videoPart.mime_type || "video/mp4",
-              interactionId: interaction.id || crypto7.randomUUID(),
+              interactionId: interaction.id || crypto8.randomUUID(),
               isNativeInteraction: true,
               model: "gemini-omni-1.2-flash"
             });
@@ -15047,7 +15184,7 @@ ${plainScript}` }] }],
             colorGrade: parsed.colorGrade || "contrast(106%) saturate(108%)",
             scenes: normalizedScenes
           },
-          interactionId: crypto7.randomUUID(),
+          interactionId: crypto8.randomUUID(),
           isNativeInteraction: false,
           model: "metis-cinema",
           fallbackNotice: "Rendered using Metis Free Cinema Engine (30fps storyboard motion synthesis). Connect a billing-enabled key in Settings > Secrets for native gemini-omni-1.2-flash photorealistic MP4 output."
@@ -15199,7 +15336,7 @@ ${agentDateTimeContext}${formatMemoryBlock(memoryPool)}`;
             sendEvent({
               type: "step",
               step: {
-                id: crypto7.randomUUID(),
+                id: crypto8.randomUUID(),
                 kind: "plan",
                 title: `Updated execution plan (${tasks.length} steps)`,
                 toolName: name,
@@ -15226,7 +15363,7 @@ ${agentDateTimeContext}${formatMemoryBlock(memoryPool)}`;
             sendEvent({
               type: "step",
               step: {
-                id: crypto7.randomUUID(),
+                id: crypto8.randomUUID(),
                 kind: "memory",
                 title: `Recalled ${results.length} memory ${results.length === 1 ? "item" : "items"}`,
                 toolName: name,
@@ -15245,7 +15382,7 @@ ${agentDateTimeContext}${formatMemoryBlock(memoryPool)}`;
             const content = String(args.content || "").trim().slice(0, 220);
             if (content) {
               memoryPool.push({
-                id: crypto7.randomUUID(),
+                id: crypto8.randomUUID(),
                 category,
                 content
               });
@@ -15256,7 +15393,7 @@ ${agentDateTimeContext}${formatMemoryBlock(memoryPool)}`;
               sendEvent({
                 type: "step",
                 step: {
-                  id: crypto7.randomUUID(),
+                  id: crypto8.randomUUID(),
                   kind: "memory",
                   title: `Stored new ${category} in Memory Vault`,
                   toolName: name,
@@ -15278,7 +15415,7 @@ ${agentDateTimeContext}${formatMemoryBlock(memoryPool)}`;
               sendEvent({
                 type: "step",
                 step: {
-                  id: crypto7.randomUUID(),
+                  id: crypto8.randomUUID(),
                   kind: "tool",
                   title: `Computed ${label}`,
                   toolName: name,
@@ -15294,7 +15431,7 @@ ${agentDateTimeContext}${formatMemoryBlock(memoryPool)}`;
               sendEvent({
                 type: "step",
                 step: {
-                  id: crypto7.randomUUID(),
+                  id: crypto8.randomUUID(),
                   kind: "tool",
                   title: `Calculation error for ${label}`,
                   toolName: name,
@@ -15318,7 +15455,7 @@ ${agentDateTimeContext}${formatMemoryBlock(memoryPool)}`;
               sendEvent({
                 type: "step",
                 step: {
-                  id: crypto7.randomUUID(),
+                  id: crypto8.randomUUID(),
                   kind: "tool",
                   title: `Prepared ${studio} studio handoff: ${title}`,
                   toolName: name,
@@ -15776,7 +15913,7 @@ ${existingList || "None"}`,
   };
   const launchFreeTierResearchJob = (opts) => {
     pruneFreeResearchJobs();
-    const jobId = `free-research-${crypto7.randomUUID()}`;
+    const jobId = `free-research-${crypto8.randomUUID()}`;
     const job = {
       id: jobId,
       prompt: opts.prompt,
