@@ -14,7 +14,7 @@ import { useEffect, useRef, useState } from "react";
 import {
   float32ChunksToWavBase64,
   getLiveTranslateWsUrl,
-  sendLiveTranslateTurn,
+  streamLiveTranslateTurn,
 } from "../lib/api";
 
 const TARGET_LANGUAGES = [
@@ -302,35 +302,41 @@ export function LiveTranslateStudio() {
       const langCode = targetLangRef.current;
       const langLabel =
         TARGET_LANGUAGES.find((l) => l.code === langCode)?.label || langCode;
-      const res = await sendLiveTranslateTurn({
-        audioBase64,
-        mimeType: "audio/wav",
-        targetLanguageCode: langCode,
-        targetLanguageLabel: langLabel,
-        echoTargetLanguage: echoTargetRef.current,
-        voiceName: voiceNameRef.current || "Kore",
-        glossary: glossaryRef.current.trim(),
-      });
-      setLiveInput("");
-      setLiveOutput("");
-      if (res.sourceTranscript || res.translatedText) {
-        setTurns((prev) => [
-          ...prev,
-          {
-            id: crypto.randomUUID(),
-            input: res.sourceTranscript || "—",
-            output: res.translatedText || "—",
-            timestamp: new Date().toLocaleTimeString([], {
-              hour: "2-digit",
-              minute: "2-digit",
-              second: "2-digit",
-            }),
+      await streamLiveTranslateTurn(
+        {
+          audioBase64,
+          mimeType: "audio/wav",
+          targetLanguageCode: langCode,
+          targetLanguageLabel: langLabel,
+          echoTargetLanguage: echoTargetRef.current,
+          voiceName: voiceNameRef.current || "Kore",
+          glossary: glossaryRef.current.trim(),
+        },
+        {
+          onTranslation: (res) => {
+            setLiveInput("");
+            setLiveOutput("");
+            if (res.sourceTranscript || res.translatedText) {
+              setTurns((prev) => [
+                ...prev,
+                {
+                  id: crypto.randomUUID(),
+                  input: res.sourceTranscript || "—",
+                  output: res.translatedText || "—",
+                  timestamp: new Date().toLocaleTimeString([], {
+                    hour: "2-digit",
+                    minute: "2-digit",
+                    second: "2-digit",
+                  }),
+                },
+              ]);
+            }
           },
-        ]);
-      }
-      if (res.audioBase64) {
-        await playWavBase64(res.audioBase64);
-      }
+          onAudio: (audio) => {
+            void playWavBase64(audio);
+          },
+        }
+      );
     } catch (err) {
       setLiveInput("");
       setError(
@@ -499,7 +505,7 @@ export function LiveTranslateStudio() {
       }
 
       const source = inputCtx.createMediaStreamSource(stream);
-      const processor = inputCtx.createScriptProcessor(4096, 1, 1);
+      const processor = inputCtx.createScriptProcessor(2048, 1, 1);
       processorRef.current = processor;
 
       processor.onaudioprocess = (e) => {
@@ -548,8 +554,8 @@ export function LiveTranslateStudio() {
 
         const shouldFlush =
           vadSpeakingRef.current &&
-          ((vadSilenceFramesRef.current >= 5 && vadSpeechFramesRef.current >= 2) ||
-            vadChunksRef.current.length >= 46);
+          ((vadSilenceFramesRef.current >= 4 && vadSpeechFramesRef.current >= 3) ||
+            vadChunksRef.current.length >= 88);
 
         if (shouldFlush) {
           const captured = vadChunksRef.current;

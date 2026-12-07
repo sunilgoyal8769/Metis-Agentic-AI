@@ -22,8 +22,8 @@ import { useEffect, useRef, useState, type ChangeEvent, type KeyboardEvent } fro
 import {
   fileToBase64,
   formatBytes,
-  generateSpeech,
   streamMetisChat,
+  streamSpeechTts,
   teachMetisFeedback,
   transcribeAudio,
 } from "../lib/api";
@@ -475,14 +475,84 @@ export function DialogueStudio({
     if (audioUrls[msg.id]) return;
     setSpeakingId(msg.id);
     try {
-      const plain = msg.text.replace(/[#*`_~>-]/g, " ").slice(0, 1400);
-      const res = await generateSpeech({
-        mode: "single",
-        text: plain,
-        voiceName: "Kore",
-        style: "Calm, clear, articulate narrator",
-      });
-      const dataUrl = `data:${res.mimeType};base64,${res.audioBase64}`;
+      const plain = msg.text.replace(/[#*`_~>-]/g, " ").slice(0, 1400).trim();
+      if (!plain) return;
+
+      const AudioCtx =
+        window.AudioContext ||
+        (window as unknown as { webkitAudioContext: typeof AudioContext })
+          .webkitAudioContext;
+      const playCtx = AudioCtx ? new AudioCtx() : null;
+      if (playCtx && playCtx.state === "suspended") {
+        void playCtx.resume().catch(() => {});
+      }
+      let nextPlayAt = playCtx ? playCtx.currentTime : 0;
+      const wavBuffers: Uint8Array[] = [];
+      let streamErr: string | null = null;
+
+      await streamSpeechTts(
+        {
+          text: plain,
+          voiceName: "Kore",
+          style: "Calm, clear, articulate narrator",
+        },
+        {
+          onAudioChunk: (audioBase64) => {
+            try {
+              const binary = atob(audioBase64);
+              const bytes = new Uint8Array(binary.length);
+              for (let i = 0; i < binary.length; i += 1) {
+                bytes[i] = binary.charCodeAt(i);
+              }
+              wavBuffers.push(bytes);
+              if (playCtx) {
+                void playCtx.decodeAudioData(bytes.buffer.slice(0)).then((buf) => {
+                  const src = playCtx.createBufferSource();
+                  src.buffer = buf;
+                  src.connect(playCtx.destination);
+                  const startAt = Math.max(playCtx.currentTime + 0.02, nextPlayAt);
+                  src.start(startAt);
+                  nextPlayAt = startAt + buf.duration;
+                }).catch(() => {});
+              }
+            } catch {
+              // Ignore chunk decode issues
+            }
+          },
+          onDone: () => {},
+          onError: (errMsg) => {
+            streamErr = errMsg;
+          },
+        }
+      );
+
+      if (streamErr || wavBuffers.length === 0) return;
+
+      // Combine streamed WAV chunks into a single replayable WAV data URL
+      let combinedWav: Uint8Array;
+      if (wavBuffers.length === 1) {
+        combinedWav = wavBuffers[0];
+      } else {
+        const header = wavBuffers[0].slice(0, 44);
+        const pcmParts = wavBuffers.map((b) => (b.length > 44 ? b.slice(44) : b));
+        const totalPcmBytes = pcmParts.reduce((sum, p) => sum + p.length, 0);
+        combinedWav = new Uint8Array(44 + totalPcmBytes);
+        combinedWav.set(header, 0);
+        const view = new DataView(combinedWav.buffer);
+        view.setUint32(4, 36 + totalPcmBytes, true);
+        view.setUint32(40, totalPcmBytes, true);
+        let offset = 44;
+        for (const p of pcmParts) {
+          combinedWav.set(p, offset);
+          offset += p.length;
+        }
+      }
+
+      let binStr = "";
+      for (let i = 0; i < combinedWav.length; i += 8192) {
+        binStr += String.fromCharCode(...combinedWav.subarray(i, i + 8192));
+      }
+      const dataUrl = `data:audio/wav;base64,${btoa(binStr)}`;
       setAudioUrls((prev) => ({ ...prev, [msg.id]: dataUrl }));
       onSaveAsset({
         id: crypto.randomUUID(),
@@ -490,8 +560,8 @@ export function DialogueStudio({
         title: "Dialogue Readout",
         prompt: plain.slice(0, 120),
         dataUrl,
-        mimeType: res.mimeType,
-        model: res.model,
+        mimeType: "audio/wav",
+        model: "metis-voice-studio",
         createdAt: Date.now(),
         meta: "Speech · Kore · WAV",
       });
@@ -839,7 +909,6 @@ export function DialogueStudio({
                           <audio
                             src={audioUrls[msg.id]}
                             controls
-                            autoPlay
                             className="h-9 w-full max-w-md"
                           />
                         </div>

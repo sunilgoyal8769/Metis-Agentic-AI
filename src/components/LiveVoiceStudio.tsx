@@ -32,7 +32,7 @@ import {
   float32ChunksToWavBase64,
   getClientTimeZone,
   getLiveVoiceWsUrl,
-  sendLiveVoiceTurn,
+  streamLiveVoiceTurn,
   type LiveVoicePreset,
 } from "../lib/api";
 import type { MemoryCategory, MemoryItem, StudioTab } from "../types/metis";
@@ -307,6 +307,7 @@ export function LiveVoiceStudio({
   const vadSilenceFramesRef = useRef(0);
   const vadSpeechFramesRef = useRef(0);
   const serverlessBusyRef = useRef(false);
+  const serverlessAbortRef = useRef<AbortController | null>(null);
   const onAddMemoryRef = useRef(onAddMemory);
   const onCommitTurnRef = useRef(onCommitTurn);
 
@@ -555,6 +556,8 @@ export function LiveVoiceStudio({
       vadSpeakingRef.current = false;
       vadSilenceFramesRef.current = 0;
       vadSpeechFramesRef.current = 0;
+      serverlessAbortRef.current?.abort();
+      serverlessAbortRef.current = null;
       serverlessBusyRef.current = false;
       setInteractionState("IDLE");
       setIsModelSpeaking(false);
@@ -666,10 +669,13 @@ export function LiveVoiceStudio({
     async (opts: { audioBase64?: string; text?: string }) => {
       if (serverlessBusyRef.current) return;
       serverlessBusyRef.current = true;
+      serverlessAbortRef.current?.abort();
+      const controller = new AbortController();
+      serverlessAbortRef.current = controller;
       setInteractionState("IN_PROGRESS");
       setError(null);
       if (opts.audioBase64 && !opts.text) {
-        setLiveUserText("Listening & transcribing…");
+        setLiveUserText("Transcribing…");
       }
 
       try {
@@ -678,100 +684,106 @@ export function LiveVoiceStudio({
             (e): e is Extract<TimelineEntry, { kind: "message" }> =>
               e.kind === "message"
           )
-          .slice(-10)
+          .slice(-8)
           .map((e) => ({ role: e.role, text: e.text }));
 
         const videoBase64 = captureCurrentVideoFrameBase64();
-        const result = await sendLiveVoiceTurn({
-          audioBase64: opts.audioBase64,
-          mimeType: "audio/wav",
-          text: opts.text,
-          videoBase64,
-          videoMimeType: videoBase64 ? "image/jpeg" : undefined,
-          history: recentHistory,
-          voiceName: selectedVoiceRef.current,
-          systemInstruction: buildSystemInstruction(
-            personaIdRef.current,
-            customInstructionRef.current
-          ),
-          enableTools: enableToolsRef.current,
-        });
-
-        setLiveUserText("");
-        const stamp = nowTimeLabel();
-        const newEntries: TimelineEntry[] = [];
-
-        if (!opts.text && result.userTranscript) {
-          newEntries.push({
-            id: crypto.randomUUID(),
-            kind: "message",
-            role: "user",
-            text: result.userTranscript,
-            timestamp: stamp,
-          });
-          onCommitTurnRef.current?.("user", result.userTranscript);
-        }
-
-        if (result.assistantText) {
-          newEntries.push({
-            id: crypto.randomUUID(),
-            kind: "message",
-            role: "model",
-            text: result.assistantText,
-            timestamp: stamp,
-          });
-          onCommitTurnRef.current?.("model", result.assistantText);
-        }
-
-        if (Array.isArray(result.toolEvents)) {
-          for (const ev of result.toolEvents) {
-            if (ev.name === "save_memory" && ev.args?.fact) {
-              const fact = String(ev.args.fact);
-              onAddMemoryRef.current("fact", fact, "agent-tool");
-              newEntries.push({
-                id: crypto.randomUUID(),
-                kind: "memory",
-                category: "fact",
-                content: fact,
-                timestamp: stamp,
-              });
-            } else if (ev.name === "handoff_to_studio" && ev.args?.studio) {
-              const rawStudio = String(ev.args.studio);
-              const prompt = String(ev.args.prompt || "");
-              if (["image", "video", "audio"].includes(rawStudio)) {
-                newEntries.push({
-                  id: crypto.randomUUID(),
-                  kind: "handoff",
-                  studio: rawStudio as "image" | "video" | "audio",
-                  title: `Open ${rawStudio} Studio`,
-                  prompt,
-                  timestamp: stamp,
-                });
+        await streamLiveVoiceTurn(
+          {
+            audioBase64: opts.audioBase64,
+            mimeType: "audio/wav",
+            text: opts.text,
+            videoBase64,
+            videoMimeType: videoBase64 ? "image/jpeg" : undefined,
+            history: recentHistory,
+            voiceName: selectedVoiceRef.current,
+            systemInstruction: buildSystemInstruction(
+              personaIdRef.current,
+              customInstructionRef.current
+            ),
+            enableTools: enableToolsRef.current,
+          },
+          {
+            onTranscript: (transcriptText) => {
+              if (!opts.text && transcriptText.trim()) {
+                liveUserTextRef.current = transcriptText.trim();
+                setLiveUserText(liveUserTextRef.current);
               }
-            }
-          }
-        }
-
-        if (newEntries.length > 0) {
-          setTimeline((prev) => [...prev, ...newEntries]);
-        }
-
-        if (result.audioBase64) {
-          await playWavBase64(result.audioBase64);
-        }
-      } catch (err) {
-        setLiveUserText("");
-        setError(
-          err instanceof Error
-            ? err.message
-            : "Unable to complete live voice turn."
+            },
+            onTextDelta: (delta) => {
+              if (liveUserTextRef.current.trim()) {
+                flushDrafts("user");
+              } else {
+                setLiveUserText("");
+              }
+              liveModelTextRef.current += delta;
+              setLiveModelText(liveModelTextRef.current);
+            },
+            onTools: (toolEvents) => {
+              const stamp = nowTimeLabel();
+              const toolEntries: TimelineEntry[] = [];
+              for (const ev of toolEvents) {
+                if (ev.name === "save_memory" && ev.args?.fact) {
+                  const fact = String(ev.args.fact);
+                  onAddMemoryRef.current("fact", fact, "agent-tool");
+                  toolEntries.push({
+                    id: crypto.randomUUID(),
+                    kind: "memory",
+                    category: "fact",
+                    content: fact,
+                    timestamp: stamp,
+                  });
+                } else if (ev.name === "handoff_to_studio" && ev.args?.studio) {
+                  const rawStudio = String(ev.args.studio);
+                  const prompt = String(ev.args.prompt || "");
+                  if (["image", "video", "audio"].includes(rawStudio)) {
+                    toolEntries.push({
+                      id: crypto.randomUUID(),
+                      kind: "handoff",
+                      studio: rawStudio as "image" | "video" | "audio",
+                      title: `Open ${rawStudio} Studio`,
+                      prompt,
+                      timestamp: stamp,
+                    });
+                  }
+                }
+              }
+              if (toolEntries.length > 0) {
+                setTimeline((prev) => [...prev, ...toolEntries]);
+              }
+            },
+            onAudio: (audioBase64) => {
+              void playWavBase64(audioBase64);
+            },
+            onDone: () => {
+              flushDrafts("both");
+            },
+          },
+          controller.signal
         );
+      } catch (err) {
+        if ((err as Error).name !== "AbortError") {
+          setLiveUserText("");
+          setError(
+            err instanceof Error
+              ? err.message
+              : "Unable to complete live voice turn."
+          );
+        }
       } finally {
+        if (serverlessAbortRef.current === controller) {
+          serverlessAbortRef.current = null;
+        }
         serverlessBusyRef.current = false;
         setInteractionState("IDLE");
       }
     },
-    [buildSystemInstruction, captureCurrentVideoFrameBase64, playWavBase64]
+    [
+      buildSystemInstruction,
+      captureCurrentVideoFrameBase64,
+      flushDrafts,
+      playWavBase64,
+    ]
   );
 
   // Start Live Voice Session (WebSocket primary with automatic Serverless HTTP Voice fallback)
@@ -1002,9 +1014,9 @@ export function LiveVoiceStudio({
         };
       }
 
-      // Wire 16kHz PCM microphone capture (supports both WS streaming & Serverless VAD capture)
+      // Wire 16kHz PCM microphone capture (supports both WS streaming & fast Serverless VAD capture)
       const micSource = inputCtx.createMediaStreamSource(stream);
-      const processor = inputCtx.createScriptProcessor(4096, 1, 1);
+      const processor = inputCtx.createScriptProcessor(2048, 1, 1);
       processorRef.current = processor;
 
       processor.onaudioprocess = (e) => {
@@ -1029,7 +1041,7 @@ export function LiveVoiceStudio({
           return;
         }
 
-        // Serverless Voice Activity Detection (4096 samples @ 16kHz ≈ 0.256s per frame)
+        // Serverless Voice Activity Detection (2048 samples @ 16kHz ≈ 0.128s per frame)
         if (serverlessBusyRef.current) return;
 
         const SPEECH_RMS = 0.018;
@@ -1056,8 +1068,8 @@ export function LiveVoiceStudio({
 
         const shouldFlush =
           vadSpeakingRef.current &&
-          ((vadSilenceFramesRef.current >= 5 && vadSpeechFramesRef.current >= 2) ||
-            vadChunksRef.current.length >= 46);
+          ((vadSilenceFramesRef.current >= 4 && vadSpeechFramesRef.current >= 3) ||
+            vadChunksRef.current.length >= 88);
 
         if (shouldFlush) {
           const captured = vadChunksRef.current;

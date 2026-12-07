@@ -716,10 +716,51 @@ function ensureWavBase64(base64Data: string, mimeType?: string): string {
   return Buffer.concat([header, rawBuf]).toString("base64");
 }
 
+const modelCooldownUntil = new Map<string, number>();
+
+function recordModelFailure(model: string, err: unknown): void {
+  if (isModelUnavailableError(err)) {
+    // 404 / deprecated model: skip for 10 minutes
+    modelCooldownUntil.set(model, Date.now() + 10 * 60 * 1000);
+  } else if (isTransientError(err) || isQuotaOrRateError(err)) {
+    // 503 / 429 spike: prefer healthy fallbacks for 15 seconds
+    modelCooldownUntil.set(model, Date.now() + 15 * 1000);
+  }
+}
+
+function filterFastCandidates(candidates: string[]): string[] {
+  const now = Date.now();
+  const deduped: string[] = [];
+  for (const m of candidates) {
+    if (!deduped.includes(m)) deduped.push(m);
+  }
+  const healthy = deduped.filter((m) => (modelCooldownUntil.get(m) ?? 0) <= now);
+  const cooled = deduped.filter((m) => (modelCooldownUntil.get(m) ?? 0) > now);
+  return healthy.length > 0 ? [...healthy, ...cooled] : deduped;
+}
+
+function buildFastConfig(
+  model: string,
+  level: "minimal" | "low" = "minimal"
+): Record<string, unknown> {
+  if (model.startsWith("gemini-3")) {
+    return {
+      thinkingConfig: {
+        thinkingLevel:
+          level === "minimal" ? ThinkingLevel.MINIMAL : ThinkingLevel.LOW,
+      },
+    };
+  }
+  if (model === "gemini-4-hydrogen") {
+    return { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } };
+  }
+  return {};
+}
+
 async function withRetry<T>(
   fn: () => Promise<T>,
   retries = process.env.VERCEL ? 1 : 2,
-  baseDelayMs = process.env.VERCEL ? 500 : 800
+  baseDelayMs = process.env.VERCEL ? 300 : 500
 ): Promise<T> {
   let lastErr: unknown;
   for (let attempt = 0; attempt <= retries; attempt += 1) {
@@ -810,18 +851,27 @@ function resolveThinkingLevel(
   model: string,
   level?: string
 ): ThinkingLevel | undefined {
-  if (!level || level === "auto") return undefined;
   if (!model.startsWith("gemini-3") && !model.startsWith("gemini-4")) {
     return undefined;
   }
-  const normalized = level.toUpperCase();
+  const normalized = (level || "auto").toUpperCase();
 
-  if (model === "gemini-3.1-flash-lite") {
+  if (normalized === "AUTO") {
+    if (model.startsWith("gemini-3")) return ThinkingLevel.MINIMAL;
+    if (model === "gemini-4-hydrogen") return ThinkingLevel.LOW;
+    return undefined;
+  }
+
+  if (
+    model === "gemini-3.1-flash-lite" ||
+    model === "gemini-3.5-flash-lite" ||
+    model === "gemini-3.5-flash"
+  ) {
     if (normalized === "MINIMAL") return ThinkingLevel.MINIMAL;
     if (normalized === "LOW") return ThinkingLevel.LOW;
     if (normalized === "MEDIUM") return ThinkingLevel.MEDIUM;
     if (normalized === "HIGH") return ThinkingLevel.HIGH;
-    return ThinkingLevel.LOW;
+    return ThinkingLevel.MINIMAL;
   }
 
   if (model === "gemini-4-carbon" || model === "gemini-4-argon") {
@@ -862,22 +912,91 @@ function resolveFreeTextModel(requested?: string): string {
 
 function buildTextCandidateList(primary: string): string[] {
   const resolved = resolveFreeTextModel(primary);
-  return resolved === "gemini-3.1-flash-lite"
-    ? [
-        "gemini-3.1-flash-lite",
-        "gemini-4-hydrogen",
-        "gemini-2.5-flash",
-        "gemini-2.5-flash-lite",
-      ]
-    : [
-        "gemini-4-hydrogen",
-        "gemini-3.1-flash-lite",
-        "gemini-2.5-flash",
-        "gemini-2.5-flash-lite",
-      ];
+  const ordered =
+    resolved === "gemini-3.1-flash-lite"
+      ? [
+          "gemini-3.5-flash-lite",
+          "gemini-3.5-flash",
+          "gemini-3.1-flash-lite",
+          "gemini-4-hydrogen",
+        ]
+      : [
+          "gemini-4-hydrogen",
+          "gemini-3.5-flash",
+          "gemini-3.5-flash-lite",
+          "gemini-3.1-flash-lite",
+        ];
+  return filterFastCandidates(ordered);
 }
 
-const ALLOWED_VOICES = new Set(["Kore", "Puck", "Charon", "Fenrir", "Zephyr"]);
+const ALLOWED_VOICES = new Set([
+  "Kore",
+  "Puck",
+  "Charon",
+  "Fenrir",
+  "Zephyr",
+  "Aoede",
+  "Leda",
+  "Orus",
+]);
+
+async function synthesizeFastTtsClip(
+  v1betaAi: GoogleGenAI,
+  text: string,
+  voiceName: string,
+  style?: string,
+  preferQuality = false
+): Promise<string> {
+  const cleanText = text.trim().slice(0, 1400);
+  if (!cleanText) return "";
+  const safeVoice = ALLOWED_VOICES.has(voiceName) ? voiceName : "Kore";
+  const primaryModel = preferQuality
+    ? "gemini-3.8-flash-tts"
+    : "gemini-3.8-flash-lite-tts";
+  const candidates = filterFastCandidates([
+    primaryModel,
+    "gemini-2.5-flash-preview-tts",
+  ]);
+
+  let lastErr: unknown = null;
+  for (const model of candidates) {
+    try {
+      const is25 = model === "gemini-2.5-flash-preview-tts";
+      const part: Record<string, unknown> = is25
+        ? {
+            text: style
+              ? `Speak in a ${style} tone: ${cleanText}`
+              : `Read aloud naturally: ${cleanText}`,
+          }
+        : {
+            text: cleanText,
+            ...(style ? { speechMetadata: { style } } : {}),
+          };
+
+      const resp = await v1betaAi.models.generateContent({
+        model,
+        contents: [{ role: "user", parts: [part] }],
+        config: {
+          responseModalities: ["AUDIO"],
+          speechConfig: {
+            voiceConfig: {
+              prebuiltVoiceConfig: { voiceName: safeVoice },
+            },
+          },
+        },
+      });
+      const inline = resp.candidates?.[0]?.content?.parts?.[0]?.inlineData;
+      if (inline?.data) {
+        return ensureWavBase64(inline.data, inline.mimeType);
+      }
+    } catch (err) {
+      lastErr = err;
+      recordModelFailure(model, err);
+    }
+  }
+  if (lastErr) throw lastErr;
+  return "";
+}
 
 async function cleanupFile(filePath?: string): Promise<void> {
   if (!filePath) return;
@@ -1271,12 +1390,26 @@ export function buildApiRouter(): express.Router {
     },
   ];
 
+  let cachedVoicesList: Array<{
+    id: string;
+    display_name: string;
+    description: string;
+    gender: string;
+    language_code: string;
+    accent: string;
+  }> | null = null;
+  let cachedVoicesExpiry = 0;
+
   router.get("/live/voices", async (req, res) => {
     const search = String(req.query.search || "").trim().toLowerCase();
     const gender = String(req.query.gender || "").trim().toLowerCase();
-    const filterCurated = () =>
-      CURATED_VOICES.filter((v) => {
-        if (gender && v.gender !== gender) return false;
+    const filterList = <
+      T extends { display_name: string; description: string; gender: string }
+    >(
+      list: T[]
+    ) =>
+      list.filter((v) => {
+        if (gender && v.gender.toLowerCase() !== gender) return false;
         if (
           search &&
           !v.display_name.toLowerCase().includes(search) &&
@@ -1289,22 +1422,20 @@ export function buildApiRouter(): express.Router {
 
     try {
       if (!getApiKey()) {
-        res.json({ voices: filterCurated(), source: "curated" });
+        res.json({ voices: filterList(CURATED_VOICES), source: "curated" });
         return;
       }
-      const { v1betaAi } = getAiClients();
-      const params: Record<string, unknown> = {
-        type: ["prebuilt"],
-        page_size: 80,
-      };
-      if (search) params.search = search;
-      if (gender === "female" || gender === "male") {
-        params.gender = [gender];
+
+      if (cachedVoicesList && Date.now() < cachedVoicesExpiry) {
+        res.json({ voices: filterList(cachedVoicesList), source: "api" });
+        return;
       }
 
-      const result = await v1betaAi.voices.list(
-        params as Parameters<typeof v1betaAi.voices.list>[0]
-      );
+      const { v1betaAi } = getAiClients();
+      const result = await v1betaAi.voices.list({
+        type: ["prebuilt"],
+        page_size: 80,
+      } as Parameters<typeof v1betaAi.voices.list>[0]);
       const voices = (result.voices || [])
         .map((v) => ({
           id: v.id || "",
@@ -1316,12 +1447,16 @@ export function buildApiRouter(): express.Router {
         }))
         .filter((v) => Boolean(v.id));
 
-      res.json({
-        voices: voices.length > 0 ? voices : filterCurated(),
-        source: voices.length > 0 ? "api" : "curated",
-      });
+      if (voices.length > 0) {
+        cachedVoicesList = voices;
+        cachedVoicesExpiry = Date.now() + 10 * 60 * 1000;
+        res.json({ voices: filterList(voices), source: "api" });
+        return;
+      }
+
+      res.json({ voices: filterList(CURATED_VOICES), source: "curated" });
     } catch {
-      res.json({ voices: filterCurated(), source: "curated" });
+      res.json({ voices: filterList(CURATED_VOICES), source: "curated" });
     }
   });
 
@@ -1465,12 +1600,12 @@ export function buildApiRouter(): express.Router {
       if (useSearch || useUrlContext) {
         attempts.push(
           {
-            candidate: "gemini-3.1-flash-lite",
+            candidate: "gemini-3.5-flash-lite",
             allowSearch: false,
             allowUrl: false,
           },
           {
-            candidate: "gemini-2.5-flash",
+            candidate: "gemini-3.5-flash",
             allowSearch: false,
             allowUrl: false,
           }
@@ -1485,38 +1620,36 @@ export function buildApiRouter(): express.Router {
       for (const attempt of attempts) {
         let yieldedAnyChunk = false;
         try {
-          await withRetry(async () => {
-            const stream = await ai.models.generateContentStream({
-              model: attempt.candidate,
-              contents,
-              config: buildConfigForModel(
-                attempt.candidate,
-                attempt.allowSearch,
-                attempt.allowUrl
-              ),
-            });
+          const stream = await ai.models.generateContentStream({
+            model: attempt.candidate,
+            contents,
+            config: buildConfigForModel(
+              attempt.candidate,
+              attempt.allowSearch,
+              attempt.allowUrl
+            ),
+          });
 
-            for await (const chunk of stream) {
-              if (chunk.text) {
-                yieldedAnyChunk = true;
-                sendEvent({ type: "chunk", text: chunk.text });
-              }
-              const groundingChunks =
-                chunk.candidates?.[0]?.groundingMetadata?.groundingChunks;
-              if (Array.isArray(groundingChunks)) {
-                for (const gc of groundingChunks) {
-                  const web = (gc as { web?: { uri?: string; title?: string } })
-                    .web;
-                  if (web?.uri && !sourcesMap.has(web.uri)) {
-                    sourcesMap.set(web.uri, {
-                      title: web.title || web.uri,
-                      uri: web.uri,
-                    });
-                  }
+          for await (const chunk of stream) {
+            if (chunk.text) {
+              yieldedAnyChunk = true;
+              sendEvent({ type: "chunk", text: chunk.text });
+            }
+            const groundingChunks =
+              chunk.candidates?.[0]?.groundingMetadata?.groundingChunks;
+            if (Array.isArray(groundingChunks)) {
+              for (const gc of groundingChunks) {
+                const web = (gc as { web?: { uri?: string; title?: string } })
+                  .web;
+                if (web?.uri && !sourcesMap.has(web.uri)) {
+                  sourcesMap.set(web.uri, {
+                    title: web.title || web.uri,
+                    uri: web.uri,
+                  });
                 }
               }
             }
-          });
+          }
           if (!yieldedAnyChunk) {
             lastStreamErr = new Error(
               "Model returned an empty response. Trying fallback..."
@@ -1528,6 +1661,7 @@ export function buildApiRouter(): express.Router {
           break;
         } catch (err) {
           lastStreamErr = err;
+          recordModelFailure(attempt.candidate, err);
           if (!yieldedAnyChunk && isFailoverError(err)) {
             continue;
           }
@@ -1882,70 +2016,17 @@ export function buildApiRouter(): express.Router {
       }
 
       const safeVoice = ALLOWED_VOICES.has(voiceName) ? voiceName : "Kore";
-      const primaryModel =
-        mode === "voice_design"
-          ? "gemini-3.8-flash-tts"
-          : "gemini-3.8-flash-lite-tts";
-
-      const part: Record<string, unknown> = { text: trimmedText };
       const cleanStyle = style && String(style).trim() ? String(style).trim() : "";
-      if (cleanStyle) {
-        part.speechMetadata = { style: cleanStyle };
-      }
-
-      let wavBase64 = "";
-      let lastTtsErr: unknown = null;
-      try {
-        const response = await v1betaAi.models.generateContent({
-          model: primaryModel,
-          contents: [{ role: "user", parts: [part] }],
-          config: {
-            responseModalities: ["AUDIO"],
-            speechConfig: {
-              voiceConfig: {
-                prebuiltVoiceConfig: { voiceName: safeVoice },
-              },
-            },
-          },
-        });
-        const inline = response.candidates?.[0]?.content?.parts?.[0]?.inlineData;
-        if (inline?.data) {
-          wavBase64 = ensureWavBase64(inline.data, inline.mimeType);
-        }
-      } catch (err) {
-        lastTtsErr = err;
-      }
+      const wavBase64 = await synthesizeFastTtsClip(
+        v1betaAi,
+        trimmedText,
+        safeVoice,
+        cleanStyle,
+        mode === "voice_design"
+      );
 
       if (!wavBase64) {
-        try {
-          const fallbackPrompt = cleanStyle
-            ? `Speak in a ${cleanStyle} tone: ${trimmedText}`
-            : trimmedText;
-          const fallbackResp = await v1betaAi.models.generateContent({
-            model: "gemini-2.5-flash-preview-tts",
-            contents: [{ role: "user", parts: [{ text: fallbackPrompt }] }],
-            config: {
-              responseModalities: ["AUDIO"],
-              speechConfig: {
-                voiceConfig: {
-                  prebuiltVoiceConfig: { voiceName: safeVoice },
-                },
-              },
-            },
-          });
-          const inline = fallbackResp.candidates?.[0]?.content?.parts?.[0]?.inlineData;
-          if (inline?.data) {
-            wavBase64 = ensureWavBase64(inline.data, inline.mimeType);
-          }
-        } catch (err) {
-          lastTtsErr = err;
-        }
-      }
-
-      if (!wavBase64) {
-        throw lastTtsErr instanceof Error
-          ? lastTtsErr
-          : new Error("No audio data returned by speech synthesis.");
+        throw new Error("No audio data returned by speech synthesis.");
       }
 
       res.json({
@@ -1959,6 +2040,112 @@ export function buildApiRouter(): express.Router {
         error: formatted.message,
         needsPaidKey: formatted.needsPaidKey,
       });
+    }
+  });
+
+  // 3b. Streaming Sentence-Pipelined Speech Synthesis (SSE for instant Read Aloud)
+  router.post("/audio/tts-stream", async (req, res) => {
+    res.setHeader("Content-Type", "text/event-stream; charset=utf-8");
+    res.setHeader("Cache-Control", "no-cache, no-transform");
+    res.setHeader("Connection", "keep-alive");
+    res.setHeader("X-Accel-Buffering", "no");
+    res.flushHeaders?.();
+
+    const sendEvent = (payload: Record<string, unknown>) => {
+      if (!res.writableEnded) {
+        res.write(`data: ${JSON.stringify(payload)}\n\n`);
+      }
+    };
+
+    try {
+      const { v1betaAi } = getAiClients();
+      const { text = "", voiceName = "Kore", style = "" } = req.body ?? {};
+      const trimmedText = String(text).trim().slice(0, 1400);
+      if (!trimmedText) {
+        sendEvent({ type: "error", message: "Enter text to convert into speech." });
+        res.end();
+        return;
+      }
+
+      const safeVoice = ALLOWED_VOICES.has(String(voiceName))
+        ? String(voiceName)
+        : "Kore";
+      const cleanStyle = style && String(style).trim() ? String(style).trim() : "";
+
+      // Split into first quick sentence + up to 1-2 larger sequential chunks (avoids 429 bursts)
+      const rawSentences = trimmedText
+        .split(/(?<=[.!?।\n])\s+/)
+        .map((s) => s.trim())
+        .filter(Boolean);
+      const chunks: string[] = [];
+      for (const s of rawSentences) {
+        if (chunks.length === 0) {
+          if (s.length > 220) {
+            chunks.push(s.slice(0, 200), s.slice(200));
+          } else {
+            chunks.push(s);
+          }
+          continue;
+        }
+        const limit = chunks.length === 1 ? 200 : 560;
+        const last = chunks[chunks.length - 1];
+        if (last.length + s.length + 1 <= limit) {
+          chunks[chunks.length - 1] = `${last} ${s}`;
+        } else if (s.length > 560) {
+          for (let i = 0; i < s.length; i += 520) {
+            chunks.push(s.slice(i, i + 520));
+          }
+        } else {
+          chunks.push(s);
+        }
+      }
+      if (chunks.length === 0) chunks.push(trimmedText);
+
+      let emitted = 0;
+      let lastChunkErr: unknown = null;
+      for (let i = 0; i < chunks.length; i += 1) {
+        try {
+          const audioBase64 = await synthesizeFastTtsClip(
+            v1betaAi,
+            chunks[i],
+            safeVoice,
+            cleanStyle,
+            false
+          );
+          if (audioBase64) {
+            emitted += 1;
+            sendEvent({
+              type: "audio",
+              index: i,
+              audioBase64,
+              mimeType: "audio/wav",
+            });
+          }
+        } catch (err) {
+          lastChunkErr = err;
+          if (isQuotaOrRateError(err)) break;
+        }
+      }
+
+      if (emitted === 0) {
+        const formatted = lastChunkErr ? formatApiError(lastChunkErr) : null;
+        sendEvent({
+          type: "error",
+          message:
+            formatted?.message || "No audio data returned by speech synthesis.",
+        });
+      } else {
+        sendEvent({ type: "done", model: "metis-voice-studio" });
+      }
+      if (!res.writableEnded) res.end();
+    } catch (err) {
+      const formatted = formatApiError(err);
+      sendEvent({
+        type: "error",
+        message: formatted.message,
+        needsPaidKey: formatted.needsPaidKey,
+      });
+      if (!res.writableEnded) res.end();
     }
   });
 
@@ -2001,31 +2188,33 @@ export function buildApiRouter(): express.Router {
 
       let transcriptText = "";
       let lastTranscribeErr: unknown = null;
-      const transcribeAttempts: Array<{ client: GoogleGenAI; model: string }> = [
-        { client: v1betaAi, model: "gemini-3.5-transcribe" },
-        { client: ai, model: "gemini-3.1-flash-lite" },
-        { client: ai, model: "gemini-2.5-flash" },
-        { client: ai, model: "gemini-2.5-flash-lite" },
-      ];
-      for (const attempt of transcribeAttempts) {
+      const orderedModels = filterFastCandidates([
+        "gemini-3.5-flash-lite",
+        "gemini-3.5-flash",
+        "gemini-3.5-transcribe",
+        "gemini-3.1-flash-lite",
+        "gemini-4-hydrogen",
+      ]);
+      for (const model of orderedModels) {
+        const client = model === "gemini-3.5-transcribe" ? v1betaAi : ai;
         try {
-          const response = await withRetry(() =>
-            attempt.client.models.generateContent({
-              model: attempt.model,
-              contents: {
-                parts: [
-                  { inlineData: { mimeType, data: base64Audio } },
-                  { text: promptParts.join(" ") },
-                ],
-              },
-            })
-          );
+          const response = await client.models.generateContent({
+            model,
+            contents: {
+              parts: [
+                { inlineData: { mimeType, data: base64Audio } },
+                { text: promptParts.join(" ") },
+              ],
+            },
+            config: buildFastConfig(model, "minimal"),
+          });
           if (response.text?.trim()) {
             transcriptText = response.text;
             break;
           }
         } catch (err) {
           lastTranscribeErr = err;
+          recordModelFailure(model, err);
           if (!isFailoverError(err)) throw err;
         }
       }
@@ -4149,12 +4338,12 @@ export function buildApiRouter(): express.Router {
           const planPrompt = `${dtContext}\n\nCreate a clear, structured Deep Research plan for the following topic:\n"${opts.prompt}"\n\nInclude:\n1. Core Research Questions\n2. Key Dimensions & Comparison Criteria\n3. Target Source Types & Verification Steps\n4. Proposed Final Report Outline\n\nKeep it concise, actionable, and well-formatted in Markdown.`;
 
           let planText = "";
-          for (const candidate of [
+          for (const candidate of filterFastCandidates([
             "gemini-4-hydrogen",
+            "gemini-3.5-flash",
+            "gemini-3.5-flash-lite",
             "gemini-3.1-flash-lite",
-            "gemini-2.5-flash",
-            "gemini-2.5-flash-lite",
-          ]) {
+          ])) {
             try {
               const resp = await withRetry(() =>
                 opts.ai.models.generateContent({
@@ -4217,19 +4406,19 @@ export function buildApiRouter(): express.Router {
           useWebSearch
             ? [
                 { model: "gemini-4-hydrogen", withSearch: true },
+                { model: "gemini-3.5-flash", withSearch: true },
+                { model: "gemini-3.5-flash-lite", withSearch: true },
                 { model: "gemini-3.1-flash-lite", withSearch: true },
-                { model: "gemini-2.5-flash", withSearch: true },
-                { model: "gemini-2.5-flash-lite", withSearch: true },
                 { model: "gemini-4-hydrogen", withSearch: false },
+                { model: "gemini-3.5-flash", withSearch: false },
+                { model: "gemini-3.5-flash-lite", withSearch: false },
                 { model: "gemini-3.1-flash-lite", withSearch: false },
-                { model: "gemini-2.5-flash", withSearch: false },
-                { model: "gemini-2.5-flash-lite", withSearch: false },
               ]
             : [
                 { model: "gemini-4-hydrogen", withSearch: false },
+                { model: "gemini-3.5-flash", withSearch: false },
+                { model: "gemini-3.5-flash-lite", withSearch: false },
                 { model: "gemini-3.1-flash-lite", withSearch: false },
-                { model: "gemini-2.5-flash", withSearch: false },
-                { model: "gemini-2.5-flash-lite", withSearch: false },
               ];
 
         let lastErr: unknown;
@@ -4497,12 +4686,12 @@ export function buildApiRouter(): express.Router {
           ? `Previous Research Report:\n${priorReport.slice(0, 18000)}\n\nFollow-up question: ${prompt}`
           : prompt;
         let answer = "";
-        for (const candidate of [
+        for (const candidate of filterFastCandidates([
           "gemini-4-hydrogen",
+          "gemini-3.5-flash",
+          "gemini-3.5-flash-lite",
           "gemini-3.1-flash-lite",
-          "gemini-2.5-flash",
-          "gemini-2.5-flash-lite",
-        ]) {
+        ])) {
           try {
             const resp = await withRetry(() =>
               ai.models.generateContent({
@@ -4595,12 +4784,12 @@ STRICT MEDICAL SAFETY & RELIABILITY MANDATES:
       .join("\n\n");
 
     let lastErr: unknown;
-    const medicalModels = [
+    const medicalModels = filterFastCandidates([
       "gemini-4-hydrogen",
+      "gemini-3.5-flash",
+      "gemini-3.5-flash-lite",
       "gemini-3.1-flash-lite",
-      "gemini-2.5-flash",
-      "gemini-2.5-flash-lite",
-    ];
+    ]);
     for (let idx = 0; idx < medicalModels.length; idx += 1) {
       const candidate = medicalModels[idx];
       try {
@@ -5682,12 +5871,12 @@ STRICT MEDICAL SAFETY & RELIABILITY MANDATES:
         .filter(Boolean)
         .join("\n\n");
 
-      const liveModels = [
+      const liveModels = filterFastCandidates([
+        "gemini-3.5-flash-lite",
+        "gemini-3.5-flash",
         "gemini-3.1-flash-lite",
         "gemini-4-hydrogen",
-        "gemini-2.5-flash",
-        "gemini-2.5-flash-lite",
-      ];
+      ]);
       let parsed: {
         userTranscript?: string;
         assistantText?: string;
@@ -5703,6 +5892,7 @@ STRICT MEDICAL SAFETY & RELIABILITY MANDATES:
             model,
             contents: [{ role: "user", parts }],
             config: {
+              ...buildFastConfig(model, "minimal"),
               systemInstruction: sysInst,
               responseMimeType: "application/json",
               responseSchema: {
@@ -5726,6 +5916,7 @@ STRICT MEDICAL SAFETY & RELIABILITY MANDATES:
           break;
         } catch (err) {
           lastErr = err;
+          recordModelFailure(model, err);
         }
       }
 
@@ -5777,67 +5968,13 @@ STRICT MEDICAL SAFETY & RELIABILITY MANDATES:
         });
       }
 
-      let replyAudioBase64 = "";
-      try {
-        const ttsResp = await v1betaAi.models.generateContent({
-          model: "gemini-3.8-flash-lite-tts",
-          contents: [
-            {
-              role: "user",
-              parts: [
-                {
-                  text: assistantText.slice(0, 1400),
-                  speechMetadata: {
-                    style: "Natural, warm, clear conversational assistant voice",
-                  },
-                },
-              ],
-            },
-          ],
-          config: {
-            responseModalities: ["AUDIO"],
-            speechConfig: {
-              voiceConfig: {
-                prebuiltVoiceConfig: { voiceName: safeVoice },
-              },
-            },
-          },
-        });
-        const inline = ttsResp.candidates?.[0]?.content?.parts?.[0]?.inlineData;
-        if (inline?.data) {
-          replyAudioBase64 = ensureWavBase64(inline.data, inline.mimeType);
-        }
-      } catch {
-        replyAudioBase64 = "";
-      }
-
-      if (!replyAudioBase64) {
-        try {
-          const fallbackTts = await v1betaAi.models.generateContent({
-            model: "gemini-2.5-flash-preview-tts",
-            contents: [
-              {
-                role: "user",
-                parts: [{ text: assistantText.slice(0, 1400) }],
-              },
-            ],
-            config: {
-              responseModalities: ["AUDIO"],
-              speechConfig: {
-                voiceConfig: {
-                  prebuiltVoiceConfig: { voiceName: safeVoice },
-                },
-              },
-            },
-          });
-          const inline = fallbackTts.candidates?.[0]?.content?.parts?.[0]?.inlineData;
-          if (inline?.data) {
-            replyAudioBase64 = ensureWavBase64(inline.data, inline.mimeType);
-          }
-        } catch {
-          replyAudioBase64 = "";
-        }
-      }
+      const replyAudioBase64 = await synthesizeFastTtsClip(
+        v1betaAi,
+        assistantText,
+        safeVoice,
+        "Natural, warm, clear conversational assistant voice",
+        false
+      ).catch(() => "");
 
       res.json({
         userTranscript,
@@ -5849,6 +5986,377 @@ STRICT MEDICAL SAFETY & RELIABILITY MANDATES:
     } catch (err) {
       const formatted = formatApiError(err);
       res.status(formatted.status).json({ error: formatted.message });
+    }
+  });
+
+  // 15b. Streaming Serverless Live Voice Turn (SSE: instant transcript + streamed reply + sentence-pipelined TTS)
+  router.post("/live/voice-turn-stream", async (req, res) => {
+    res.setHeader("Content-Type", "text/event-stream; charset=utf-8");
+    res.setHeader("Cache-Control", "no-cache, no-transform");
+    res.setHeader("Connection", "keep-alive");
+    res.setHeader("X-Accel-Buffering", "no");
+    res.flushHeaders?.();
+
+    const sendEvent = (payload: Record<string, unknown>) => {
+      if (!res.writableEnded) {
+        res.write(`data: ${JSON.stringify(payload)}\n\n`);
+      }
+    };
+
+    try {
+      const { ai, v1betaAi } = getAiClients();
+      const {
+        audioBase64 = "",
+        mimeType = "audio/wav",
+        text = "",
+        videoBase64 = "",
+        videoMimeType = "image/jpeg",
+        history = [],
+        voiceName = "Kore",
+        systemInstruction = "",
+        enableTools = true,
+        clientTimeZone = "",
+      } = req.body ?? {};
+
+      const trimmedText = String(text || "").trim();
+      const hasAudio = typeof audioBase64 === "string" && audioBase64.trim().length > 20;
+      const hasVideo = typeof videoBase64 === "string" && videoBase64.trim().length > 20;
+
+      if (!trimmedText && !hasAudio) {
+        sendEvent({ type: "error", message: "Provide spoken audio or a text message." });
+        res.end();
+        return;
+      }
+
+      const safeVoice = ALLOWED_VOICES.has(String(voiceName))
+        ? String(voiceName)
+        : "Kore";
+
+      if (!hasAudio && trimmedText) {
+        sendEvent({ type: "transcript", text: trimmedText });
+      }
+
+      const dateTimeCtx = buildCurrentDateTimeContext(clientTimeZone);
+      const recentHistory = Array.isArray(history)
+        ? history
+            .slice(-8)
+            .map((h: { role?: string; text?: string }) =>
+              `${h.role === "assistant" || h.role === "model" ? "Metis" : "User"}: ${String(h.text || "").slice(0, 320)}`
+            )
+            .join("\n")
+        : "";
+
+      const parts: Array<Record<string, unknown>> = [];
+      if (hasAudio) {
+        parts.push({
+          inlineData: {
+            data: String(audioBase64).trim(),
+            mimeType: String(mimeType || "audio/wav"),
+          },
+        });
+      }
+      if (hasVideo) {
+        parts.push({
+          inlineData: {
+            data: String(videoBase64).trim(),
+            mimeType: String(videoMimeType || "image/jpeg"),
+          },
+        });
+      }
+
+      const formatInstructions = hasAudio
+        ? [
+            "Output format (strict, no markdown fences):",
+            "Line 1: USER: <accurate verbatim transcript of the user's audio>",
+            "Line 2: REPLY: <concise, natural 1-3 sentence spoken answer suitable for TTS — no markdown bullets or raw URLs>",
+            enableTools
+              ? "Optional trailing lines only if explicitly requested: MEMORY: <concise fact> or HANDOFF: <chat|image|video|audio|live-translate|analyze|documents|music|medical>|<prompt>"
+              : "",
+          ]
+            .filter(Boolean)
+            .join("\n")
+        : [
+            `User message: "${trimmedText}"`,
+            "Reply directly with a concise, natural 1-3 sentence spoken answer suitable for TTS (no markdown bullets or raw URLs).",
+            enableTools
+              ? "Only if the user explicitly asks to remember a fact or open a studio, add a final line: MEMORY: <fact> or HANDOFF: <studio>|<prompt>."
+              : "",
+          ]
+            .filter(Boolean)
+            .join("\n");
+
+      const turnPrompt = [
+        hasVideo ? "An image frame from the user's live camera/screen is attached." : "",
+        recentHistory ? `Recent conversation:\n${recentHistory}` : "",
+        trimmedText && hasAudio ? `User note: "${trimmedText}"` : "",
+        formatInstructions,
+      ]
+        .filter(Boolean)
+        .join("\n\n");
+
+      parts.push({ text: turnPrompt });
+
+      const sysInst = [
+        METIS_SYSTEM_PROMPT,
+        dateTimeCtx,
+        String(systemInstruction || "").trim(),
+        "You are operating in Metis Live Voice mode. Respond immediately, warmly, and concisely in plain spoken prose.",
+      ]
+        .filter(Boolean)
+        .join("\n\n");
+
+      const liveModels = filterFastCandidates([
+        "gemini-3.5-flash-lite",
+        "gemini-3.5-flash",
+        "gemini-3.1-flash-lite",
+        "gemini-4-hydrogen",
+      ]);
+
+      let userTranscript = trimmedText;
+      let assistantText = "";
+      const toolEvents: Array<{
+        name: string;
+        args: Record<string, unknown>;
+        result: Record<string, unknown>;
+      }> = [];
+      const validStudios = new Set([
+        "chat",
+        "image",
+        "video",
+        "audio",
+        "live-translate",
+        "analyze",
+        "documents",
+        "music",
+        "medical",
+      ]);
+
+      // Sequential TTS queue so long replies start speaking early without firing concurrent 429 bursts
+      let ttsChain: Promise<void> = Promise.resolve();
+      let ttsSentenceBuffer = "";
+      const enqueueTtsSentence = (sentence: string) => {
+        const clean = sentence.replace(/\s+/g, " ").trim();
+        if (clean.length < 2) return;
+        ttsChain = ttsChain.then(async () => {
+          const audioBase64 = await synthesizeFastTtsClip(
+            v1betaAi,
+            clean,
+            safeVoice,
+            "Natural, warm, clear conversational assistant voice",
+            false
+          ).catch(() => "");
+          if (audioBase64) {
+            sendEvent({
+              type: "audio",
+              audioBase64,
+              mimeType: "audio/wav",
+            });
+          }
+        });
+      };
+
+      const pushReplyText = (delta: string) => {
+        if (!delta) return;
+        assistantText += delta;
+        sendEvent({ type: "text_delta", text: delta });
+        ttsSentenceBuffer += delta;
+
+        while (true) {
+          const match = ttsSentenceBuffer.match(/^([\s\S]{90,}?[.!?।\n])(?:\s+|$)/);
+          if (match) {
+            enqueueTtsSentence(match[1]);
+            ttsSentenceBuffer = ttsSentenceBuffer.slice(match[0].length);
+          } else if (ttsSentenceBuffer.length >= 260) {
+            const cutIdx = ttsSentenceBuffer.lastIndexOf(" ", 240);
+            const idx = cutIdx > 80 ? cutIdx : 240;
+            enqueueTtsSentence(ttsSentenceBuffer.slice(0, idx));
+            ttsSentenceBuffer = ttsSentenceBuffer.slice(idx).trimStart();
+          } else {
+            break;
+          }
+        }
+      };
+
+      const handleControlLine = (line: string): boolean => {
+        const trimmed = line.trim();
+        if (/^MEMORY:\s*/i.test(trimmed)) {
+          const fact = trimmed.replace(/^MEMORY:\s*/i, "").trim();
+          if (enableTools && fact) {
+            toolEvents.push({
+              name: "save_memory",
+              args: { fact },
+              result: { saved: true, fact },
+            });
+          }
+          return true;
+        }
+        if (/^HANDOFF:\s*/i.test(trimmed)) {
+          const rest = trimmed.replace(/^HANDOFF:\s*/i, "");
+          const [rawStudio = "", ...promptParts] = rest.split("|");
+          const target = rawStudio.trim();
+          const promptArg = promptParts.join("|").trim();
+          if (enableTools && validStudios.has(target)) {
+            toolEvents.push({
+              name: "handoff_to_studio",
+              args: { studio: target, prompt: promptArg },
+              result: { queued: true, studio: target, prompt: promptArg },
+            });
+          }
+          return true;
+        }
+        return false;
+      };
+
+      let succeeded = false;
+      let lastErr: unknown;
+
+      for (const model of liveModels) {
+        let yieldedAny = false;
+        let phase: "user_line" | "reply_prefix" | "reply_body" = hasAudio
+          ? "user_line"
+          : "reply_body";
+        let rawBuffer = "";
+        let tailHold = "";
+
+        try {
+          const stream = await ai.models.generateContentStream({
+            model,
+            contents: [{ role: "user", parts }],
+            config: {
+              ...buildFastConfig(model, "minimal"),
+              systemInstruction: sysInst,
+            },
+          });
+
+          for await (const chunk of stream) {
+            const chunkText = chunk.text || "";
+            if (!chunkText) continue;
+            yieldedAny = true;
+
+            if (phase === "user_line") {
+              rawBuffer += chunkText;
+              const nlIdx = rawBuffer.indexOf("\n");
+              if (nlIdx >= 0) {
+                const line1 = rawBuffer.slice(0, nlIdx).trim();
+                if (/^USER:\s*/i.test(line1)) {
+                  userTranscript =
+                    line1.replace(/^USER:\s*/i, "").trim() || "(Voice input)";
+                  sendEvent({ type: "transcript", text: userTranscript });
+                  rawBuffer = rawBuffer.slice(nlIdx + 1);
+                  phase = "reply_prefix";
+                } else {
+                  userTranscript = trimmedText || "(Voice input)";
+                  sendEvent({ type: "transcript", text: userTranscript });
+                  phase = "reply_body";
+                  tailHold = rawBuffer;
+                  rawBuffer = "";
+                }
+              } else if (rawBuffer.length > 16 && !/^u?s?e?r?:?/i.test(rawBuffer.slice(0, 5))) {
+                userTranscript = trimmedText || "(Voice input)";
+                sendEvent({ type: "transcript", text: userTranscript });
+                phase = "reply_body";
+                tailHold = rawBuffer;
+                rawBuffer = "";
+              }
+            }
+
+            if (phase === "reply_prefix") {
+              const trimmedLeading = rawBuffer.replace(/^\s+/, "");
+              if (trimmedLeading.length >= 6 || trimmedLeading.includes("\n")) {
+                if (/^REPLY:\s*/i.test(trimmedLeading)) {
+                  tailHold = trimmedLeading.replace(/^REPLY:\s*/i, "");
+                } else {
+                  tailHold = trimmedLeading;
+                }
+                rawBuffer = "";
+                phase = "reply_body";
+              } else {
+                continue;
+              }
+            } else if (phase === "reply_body") {
+              tailHold += chunkText;
+            }
+
+            if (phase === "reply_body" && tailHold) {
+              // Process complete lines safely while holding back partial trailing MEMORY:/HANDOFF: prefixes
+              let safetyIdx = tailHold.lastIndexOf("\n");
+              if (safetyIdx >= 0) {
+                const completePart = tailHold.slice(0, safetyIdx + 1);
+                const lines = completePart.split("\n");
+                for (let i = 0; i < lines.length - 1; i += 1) {
+                  const l = lines[i];
+                  if (!handleControlLine(l)) {
+                    pushReplyText(`${l}\n`);
+                  }
+                }
+                tailHold = tailHold.slice(safetyIdx + 1);
+              }
+              if (
+                tailHold.length > 10 &&
+                !/^(?:MEMORY:|HANDOFF:)/i.test(tailHold.trimStart().slice(0, 9))
+              ) {
+                pushReplyText(tailHold);
+                tailHold = "";
+              }
+            }
+          }
+
+          if (phase === "user_line" && rawBuffer.trim()) {
+            const cleaned = rawBuffer.replace(/^USER:\s*/i, "").trim();
+            userTranscript = cleaned || trimmedText || "(Voice input)";
+            sendEvent({ type: "transcript", text: userTranscript });
+          } else if (phase === "reply_prefix" && rawBuffer.trim()) {
+            pushReplyText(rawBuffer.replace(/^REPLY:\s*/i, "").trim());
+          } else if (tailHold) {
+            for (const l of tailHold.split("\n")) {
+              if (!handleControlLine(l)) {
+                pushReplyText(l);
+              }
+            }
+          }
+
+          if (!yieldedAny || !assistantText.trim()) {
+            throw new Error("Model returned an empty response.");
+          }
+          succeeded = true;
+          break;
+        } catch (err) {
+          lastErr = err;
+          recordModelFailure(model, err);
+          if (!yieldedAny && isFailoverError(err)) {
+            continue;
+          }
+          if (!succeeded) throw err;
+        }
+      }
+
+      if (!succeeded) {
+        throw lastErr instanceof Error
+          ? lastErr
+          : new Error("Unable to process live voice turn.");
+      }
+
+      if (ttsSentenceBuffer.trim()) {
+        enqueueTtsSentence(ttsSentenceBuffer.trim());
+        ttsSentenceBuffer = "";
+      }
+
+      if (toolEvents.length > 0) {
+        sendEvent({ type: "tools", toolEvents });
+      }
+
+      await ttsChain;
+
+      sendEvent({
+        type: "done",
+        userTranscript: userTranscript || trimmedText || "(Voice input)",
+        assistantText: assistantText.trim(),
+      });
+      if (!res.writableEnded) res.end();
+    } catch (err) {
+      const formatted = formatApiError(err);
+      sendEvent({ type: "error", message: formatted.message });
+      if (!res.writableEnded) res.end();
     }
   });
 
@@ -5907,12 +6415,168 @@ STRICT MEDICAL SAFETY & RELIABILITY MANDATES:
           .join("\n\n"),
       });
 
-      const translateModels = [
-        "gemini-3.1-flash-lite",
-        "gemini-4-hydrogen",
-        "gemini-2.5-flash",
-        "gemini-2.5-flash-lite",
-      ];
+      const runTranslate = async () => {
+        const translateModels = filterFastCandidates([
+          "gemini-3.5-flash-lite",
+          "gemini-3.5-flash",
+          "gemini-3.1-flash-lite",
+          "gemini-4-hydrogen",
+        ]);
+        let parsed: {
+          sourceTranscript?: string;
+          translatedText?: string;
+          detectedLanguage?: string;
+        } | null = null;
+        let lastErr: unknown;
+
+        for (const model of translateModels) {
+          try {
+            const resp = await ai.models.generateContent({
+              model,
+              contents: [{ role: "user", parts }],
+              config: {
+                ...buildFastConfig(model, "minimal"),
+                responseMimeType: "application/json",
+                responseSchema: {
+                  type: Type.OBJECT,
+                  properties: {
+                    sourceTranscript: { type: Type.STRING },
+                    translatedText: { type: Type.STRING },
+                    detectedLanguage: { type: Type.STRING },
+                  },
+                  required: ["sourceTranscript", "translatedText"],
+                },
+              },
+            });
+            const raw = (resp.text || "{}")
+              .trim()
+              .replace(/^```(?:json)?\s*/i, "")
+              .replace(/\s*```$/i, "");
+            parsed = JSON.parse(raw);
+            break;
+          } catch (err) {
+            lastErr = err;
+            recordModelFailure(model, err);
+          }
+        }
+
+        if (!parsed || !parsed.translatedText) {
+          throw lastErr instanceof Error
+            ? lastErr
+            : new Error("Translation failed.");
+        }
+
+        return {
+          sourceTranscript: String(parsed.sourceTranscript || trimmedText).trim(),
+          translatedText: String(parsed.translatedText).trim(),
+          detectedLanguage: String(parsed.detectedLanguage || "").trim(),
+        };
+      };
+
+      const { sourceTranscript, translatedText, detectedLanguage } =
+        await runTranslate();
+
+      const replyAudioBase64 = await synthesizeFastTtsClip(
+        v1betaAi,
+        translatedText,
+        safeVoice,
+        `Clear, natural native speaker pronouncing ${targetDesc} fluently`,
+        false
+      ).catch(() => "");
+
+      res.json({
+        sourceTranscript,
+        translatedText,
+        detectedLanguage,
+        audioBase64: replyAudioBase64,
+        mimeType: "audio/wav",
+      });
+    } catch (err) {
+      const formatted = formatApiError(err);
+      res.status(formatted.status).json({ error: formatted.message });
+    }
+  });
+
+  // 16b. Streaming Serverless Live Translate Turn (SSE: instant text before TTS finishes)
+  router.post("/live/translate-turn-stream", async (req, res) => {
+    res.setHeader("Content-Type", "text/event-stream; charset=utf-8");
+    res.setHeader("Cache-Control", "no-cache, no-transform");
+    res.setHeader("Connection", "keep-alive");
+    res.setHeader("X-Accel-Buffering", "no");
+    res.flushHeaders?.();
+
+    const sendEvent = (payload: Record<string, unknown>) => {
+      if (!res.writableEnded) {
+        res.write(`data: ${JSON.stringify(payload)}\n\n`);
+      }
+    };
+
+    try {
+      const { ai, v1betaAi } = getAiClients();
+      const {
+        audioBase64 = "",
+        mimeType = "audio/wav",
+        text = "",
+        targetLanguageCode = "es-ES",
+        targetLanguageLabel = "",
+        echoTargetLanguage = false,
+        voiceName = "Kore",
+        glossary = "",
+      } = req.body ?? {};
+
+      const trimmedText = String(text || "").trim();
+      const hasAudio =
+        typeof audioBase64 === "string" && audioBase64.trim().length > 20;
+      if (!trimmedText && !hasAudio) {
+        sendEvent({
+          type: "error",
+          message: "Provide spoken audio or text to translate.",
+        });
+        res.end();
+        return;
+      }
+
+      const safeVoice = ALLOWED_VOICES.has(String(voiceName))
+        ? String(voiceName)
+        : "Kore";
+      const targetDesc = String(
+        targetLanguageLabel || targetLanguageCode || "Spanish"
+      ).trim();
+
+      const parts: Array<Record<string, unknown>> = [];
+      if (hasAudio) {
+        parts.push({
+          inlineData: {
+            data: String(audioBase64).trim(),
+            mimeType: String(mimeType || "audio/wav"),
+          },
+        });
+      }
+      parts.push({
+        text: [
+          `Act as a real-time simultaneous interpreter translating into ${targetDesc} (${String(targetLanguageCode)}).`,
+          hasAudio
+            ? "1. Transcribe the speaker's utterance in `sourceTranscript` and identify `detectedLanguage`."
+            : `1. Source text: "${trimmedText}". Put it in \`sourceTranscript\` and identify \`detectedLanguage\`.`,
+          echoTargetLanguage
+            ? `2. Translate into natural, fluent spoken ${targetDesc}. If already in ${targetDesc}, repeat cleanly.`
+            : `2. Translate into natural, fluent spoken ${targetDesc}.`,
+          glossary && String(glossary).trim()
+            ? `Glossary:\n${String(glossary).trim()}`
+            : "",
+          "Output ONLY JSON matching the schema.",
+        ]
+          .filter(Boolean)
+          .join("\n"),
+      });
+
+        const translateModels = filterFastCandidates([
+          "gemini-3.5-flash-lite",
+          "gemini-3.5-flash",
+          "gemini-3.1-flash-lite",
+          "gemini-4-hydrogen",
+        ]);
+
       let parsed: {
         sourceTranscript?: string;
         translatedText?: string;
@@ -5926,6 +6590,7 @@ STRICT MEDICAL SAFETY & RELIABILITY MANDATES:
             model,
             contents: [{ role: "user", parts }],
             config: {
+              ...buildFastConfig(model, "minimal"),
               responseMimeType: "application/json",
               responseSchema: {
                 type: Type.OBJECT,
@@ -5946,6 +6611,7 @@ STRICT MEDICAL SAFETY & RELIABILITY MANDATES:
           break;
         } catch (err) {
           lastErr = err;
+          recordModelFailure(model, err);
         }
       }
 
@@ -5955,82 +6621,41 @@ STRICT MEDICAL SAFETY & RELIABILITY MANDATES:
           : new Error("Translation failed.");
       }
 
-      const sourceTranscript = String(parsed.sourceTranscript || trimmedText).trim();
+      const sourceTranscript = String(
+        parsed.sourceTranscript || trimmedText
+      ).trim();
       const translatedText = String(parsed.translatedText).trim();
       const detectedLanguage = String(parsed.detectedLanguage || "").trim();
 
-      let replyAudioBase64 = "";
-      try {
-        const ttsResp = await v1betaAi.models.generateContent({
-          model: "gemini-3.8-flash-lite-tts",
-          contents: [
-            {
-              role: "user",
-              parts: [
-                {
-                  text: translatedText.slice(0, 1400),
-                  speechMetadata: {
-                    style: `Clear, natural native speaker pronouncing ${targetDesc} fluently`,
-                  },
-                },
-              ],
-            },
-          ],
-          config: {
-            responseModalities: ["AUDIO"],
-            speechConfig: {
-              voiceConfig: {
-                prebuiltVoiceConfig: { voiceName: safeVoice },
-              },
-            },
-          },
-        });
-        const inline = ttsResp.candidates?.[0]?.content?.parts?.[0]?.inlineData;
-        if (inline?.data) {
-          replyAudioBase64 = ensureWavBase64(inline.data, inline.mimeType);
-        }
-      } catch {
-        replyAudioBase64 = "";
-      }
-
-      if (!replyAudioBase64) {
-        try {
-          const fallbackTts = await v1betaAi.models.generateContent({
-            model: "gemini-2.5-flash-preview-tts",
-            contents: [
-              {
-                role: "user",
-                parts: [{ text: translatedText.slice(0, 1400) }],
-              },
-            ],
-            config: {
-              responseModalities: ["AUDIO"],
-              speechConfig: {
-                voiceConfig: {
-                  prebuiltVoiceConfig: { voiceName: safeVoice },
-                },
-              },
-            },
-          });
-          const inline = fallbackTts.candidates?.[0]?.content?.parts?.[0]?.inlineData;
-          if (inline?.data) {
-            replyAudioBase64 = ensureWavBase64(inline.data, inline.mimeType);
-          }
-        } catch {
-          replyAudioBase64 = "";
-        }
-      }
-
-      res.json({
+      sendEvent({
+        type: "translation",
         sourceTranscript,
         translatedText,
         detectedLanguage,
-        audioBase64: replyAudioBase64,
-        mimeType: "audio/wav",
       });
+
+      const audioBase64Reply = await synthesizeFastTtsClip(
+        v1betaAi,
+        translatedText,
+        safeVoice,
+        `Clear, natural native speaker pronouncing ${targetDesc} fluently`,
+        false
+      ).catch(() => "");
+
+      if (audioBase64Reply) {
+        sendEvent({
+          type: "audio",
+          audioBase64: audioBase64Reply,
+          mimeType: "audio/wav",
+        });
+      }
+
+      sendEvent({ type: "done" });
+      if (!res.writableEnded) res.end();
     } catch (err) {
       const formatted = formatApiError(err);
-      res.status(formatted.status).json({ error: formatted.message });
+      sendEvent({ type: "error", message: formatted.message });
+      if (!res.writableEnded) res.end();
     }
   });
 

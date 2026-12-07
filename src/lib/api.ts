@@ -1050,3 +1050,265 @@ export async function sendLiveTranslateTurn(payload: {
   );
 }
 
+async function consumeSsePost(
+  path: string,
+  body: unknown,
+  onEvent: (event: Record<string, unknown>) => void | Promise<void>,
+  signal?: AbortSignal
+): Promise<boolean> {
+  const res = await fetch(apiUrl(path), {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+    signal,
+  });
+
+  if (res.status === 404) {
+    return false;
+  }
+
+  if (!res.ok || !res.body) {
+    const raw = await res.text().catch(() => "");
+    const plain = raw.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim();
+    throw new Error(plain ? plain.slice(0, 240) : `Request failed (HTTP ${res.status}).`);
+  }
+
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+    const blocks = buffer.split("\n\n");
+    buffer = blocks.pop() ?? "";
+
+    for (const block of blocks) {
+      const dataLine = block
+        .split("\n")
+        .find((line) => line.startsWith("data: "));
+      if (!dataLine) continue;
+      let parsed: Record<string, unknown> | null = null;
+      try {
+        parsed = JSON.parse(dataLine.slice(6)) as Record<string, unknown>;
+      } catch {
+        parsed = null;
+      }
+      if (parsed) {
+        await onEvent(parsed);
+      }
+    }
+  }
+  return true;
+}
+
+export async function streamSpeechTts(
+  payload: {
+    text: string;
+    voiceName?: string;
+    style?: string;
+  },
+  callbacks: {
+    onAudioChunk: (audioBase64: string, mimeType: string, index: number) => void;
+    onDone: () => void;
+    onError: (message: string) => void;
+  },
+  signal?: AbortSignal
+): Promise<void> {
+  let finished = false;
+  try {
+    const supported = await consumeSsePost(
+      "/api/audio/tts-stream",
+      payload,
+      (ev) => {
+        if (ev.type === "audio" && typeof ev.audioBase64 === "string") {
+          callbacks.onAudioChunk(
+            ev.audioBase64,
+            String(ev.mimeType || "audio/wav"),
+            Number(ev.index || 0)
+          );
+        } else if (ev.type === "error") {
+          finished = true;
+          callbacks.onError(String(ev.message || "Speech synthesis failed."));
+        } else if (ev.type === "done") {
+          finished = true;
+          callbacks.onDone();
+        }
+      },
+      signal
+    );
+
+    if (!supported) {
+      const single = await generateSpeech({
+        mode: "single",
+        text: payload.text,
+        voiceName: payload.voiceName,
+        style: payload.style,
+      });
+      callbacks.onAudioChunk(single.audioBase64, single.mimeType, 0);
+      callbacks.onDone();
+      return;
+    }
+
+    if (!finished) callbacks.onDone();
+  } catch (err) {
+    if ((err as Error).name === "AbortError") return;
+    callbacks.onError(
+      err instanceof Error ? err.message : "Speech synthesis failed."
+    );
+  }
+}
+
+export async function streamLiveVoiceTurn(
+  payload: {
+    audioBase64?: string;
+    mimeType?: string;
+    text?: string;
+    videoBase64?: string;
+    videoMimeType?: string;
+    history?: Array<{ role: "user" | "model"; text: string }>;
+    voiceName?: string;
+    systemInstruction?: string;
+    enableTools?: boolean;
+  },
+  callbacks: {
+    onTranscript?: (text: string) => void;
+    onTextDelta?: (delta: string) => void;
+    onTools?: (
+      tools: Array<{
+        name: string;
+        args: Record<string, unknown>;
+        result: Record<string, unknown>;
+      }>
+    ) => void;
+    onAudio?: (audioBase64: string, mimeType: string) => void;
+    onDone?: (final: { userTranscript: string; assistantText: string }) => void;
+  },
+  signal?: AbortSignal
+): Promise<void> {
+  let finalUser = payload.text || "";
+  let finalAssistant = "";
+  let streamErr: string | null = null;
+
+  const supported = await consumeSsePost(
+    "/api/live/voice-turn-stream",
+    {
+      ...payload,
+      clientTimeZone: getClientTimeZone(),
+    },
+    (ev) => {
+      if (ev.type === "transcript" && typeof ev.text === "string") {
+        finalUser = ev.text;
+        callbacks.onTranscript?.(ev.text);
+      } else if (ev.type === "text_delta" && typeof ev.text === "string") {
+        finalAssistant += ev.text;
+        callbacks.onTextDelta?.(ev.text);
+      } else if (ev.type === "tools" && Array.isArray(ev.toolEvents)) {
+        callbacks.onTools?.(
+          ev.toolEvents as Array<{
+            name: string;
+            args: Record<string, unknown>;
+            result: Record<string, unknown>;
+          }>
+        );
+      } else if (ev.type === "audio" && typeof ev.audioBase64 === "string") {
+        callbacks.onAudio?.(ev.audioBase64, String(ev.mimeType || "audio/wav"));
+      } else if (ev.type === "done") {
+        if (typeof ev.userTranscript === "string") finalUser = ev.userTranscript;
+        if (typeof ev.assistantText === "string") {
+          finalAssistant = ev.assistantText;
+        }
+      } else if (ev.type === "error") {
+        streamErr = String(ev.message || "Unable to complete live voice turn.");
+      }
+    },
+    signal
+  );
+
+  if (streamErr) {
+    throw new Error(streamErr);
+  }
+
+  if (!supported) {
+    const res = await sendLiveVoiceTurn(payload);
+    if (res.userTranscript) callbacks.onTranscript?.(res.userTranscript);
+    if (res.assistantText) callbacks.onTextDelta?.(res.assistantText);
+    if (Array.isArray(res.toolEvents) && res.toolEvents.length > 0) {
+      callbacks.onTools?.(res.toolEvents);
+    }
+    if (res.audioBase64) callbacks.onAudio?.(res.audioBase64, res.mimeType);
+    callbacks.onDone?.({
+      userTranscript: res.userTranscript,
+      assistantText: res.assistantText,
+    });
+    return;
+  }
+
+  callbacks.onDone?.({
+    userTranscript: finalUser,
+    assistantText: finalAssistant,
+  });
+}
+
+export async function streamLiveTranslateTurn(
+  payload: {
+    audioBase64?: string;
+    mimeType?: string;
+    text?: string;
+    targetLanguageCode: string;
+    targetLanguageLabel?: string;
+    echoTargetLanguage?: boolean;
+    voiceName?: string;
+    glossary?: string;
+  },
+  callbacks: {
+    onTranslation?: (res: {
+      sourceTranscript: string;
+      translatedText: string;
+      detectedLanguage?: string;
+    }) => void;
+    onAudio?: (audioBase64: string, mimeType: string) => void;
+  },
+  signal?: AbortSignal
+): Promise<void> {
+  let streamErr: string | null = null;
+  const supported = await consumeSsePost(
+    "/api/live/translate-turn-stream",
+    payload,
+    (ev) => {
+      if (ev.type === "translation") {
+        callbacks.onTranslation?.({
+          sourceTranscript: String(ev.sourceTranscript || ""),
+          translatedText: String(ev.translatedText || ""),
+          detectedLanguage:
+            typeof ev.detectedLanguage === "string"
+              ? ev.detectedLanguage
+              : undefined,
+        });
+      } else if (ev.type === "audio" && typeof ev.audioBase64 === "string") {
+        callbacks.onAudio?.(ev.audioBase64, String(ev.mimeType || "audio/wav"));
+      } else if (ev.type === "error") {
+        streamErr = String(ev.message || "Live translation turn failed.");
+      }
+    },
+    signal
+  );
+
+  if (streamErr) {
+    throw new Error(streamErr);
+  }
+
+  if (!supported) {
+    const res = await sendLiveTranslateTurn(payload);
+    callbacks.onTranslation?.({
+      sourceTranscript: res.sourceTranscript,
+      translatedText: res.translatedText,
+      detectedLanguage: res.detectedLanguage,
+    });
+    if (res.audioBase64) {
+      callbacks.onAudio?.(res.audioBase64, res.mimeType);
+    }
+  }
+}
+
